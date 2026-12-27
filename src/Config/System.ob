@@ -1,0 +1,73 @@
+(** The real file and the real environment for Config. It reads the variables that the schema names, and no others. *)
+MODULE Config.System;
+IMPORT Config, Files := IO.Files, IO, Process;
+
+(** Read a file into the inputs. Config.FileMissing if there is none; otherwise Config.CannotRead or Config.TooLarge. After a
+    failure `in` is unchanged. *)
+PROCEDURE ReadFile*(VAR in: Config.Inputs; path: STRING; VAR err: Config.Error): INTEGER;
+VAR data: BYTES; report: Files.Report; blank: Config.Error; status: INTEGER; why: STRING;
+BEGIN
+  err := blank; status := Config.Ok;
+  IF Files.ReadAll(path, Config.MaxFile, data, report) = IO.Ok THEN Config.SetFileBytes(in, path, data)
+  ELSE
+    status := Config.CannotRead;
+    CASE report.reason OF
+      Files.Missing: status := Config.FileMissing; why := "the file does not exist"
+    | Files.TooLarge: status := Config.TooLarge; why := "the file is larger than 16 MiB"
+    | Files.Denied: why := "no permission to read the file"
+    | Files.IsDirectory: why := "it is a directory, not a file"
+    | Files.InvalidPath: why := "this is not a valid path"
+    ELSE why := "the file cannot be read" END;
+    IF (report.closeReason # Files.None) & (report.stage # Files.Closing) THEN why := why + ", nor closed" END;
+    Config.Fail(err, status, Config.FromFile, path, why)
+  END
+RETURN status
+END ReadFile;
+
+(** Read the variables that the schema names into the inputs. One that is not set is skipped. One that is set but empty is a value.
+    After a failure `in` is unchanged. *)
+PROCEDURE ReadEnvironment*(c: Config.Schema; VAR in: Config.Inputs; VAR err: Config.Error): INTEGER;
+VAR all: Config.Inputs; blank: Config.Error; name, value: STRING; index, got, status: INTEGER;
+BEGIN
+  err := blank; all := in; status := Config.Ok; index := 0;
+  WHILE (status = Config.Ok) & Config.NextVariable(c, index, name) DO
+    got := Process.Environment(name, value);
+    IF got = Process.Ok THEN Config.AddVariable(all, name, value)
+    ELSIF got = Process.Unrepresentable THEN
+      status := Config.InvalidText; Config.Fail(err, status, Config.FromEnvironment, name, "")
+    ELSIF got # Process.Missing THEN
+      status := Config.CannotRead; Config.Fail(err, status, Config.FromEnvironment, name, "it cannot be read")
+    END
+  END;
+  IF status = Config.Ok THEN in := all END
+RETURN status
+END ReadEnvironment;
+
+PROCEDURE Run(c: Config.Schema; path: STRING; optional: BOOLEAN; overrides: Config.Inputs;
+              VAR result: Config.Settings; VAR err: Config.Error): INTEGER;
+VAR in: Config.Inputs; status: INTEGER;
+BEGIN
+  status := Config.Check(c, err); in := overrides;
+  IF status = Config.Ok THEN
+    status := ReadFile(in, path, err);
+    IF optional & (status = Config.FileMissing) THEN status := Config.Ok END
+  END;
+  IF status = Config.Ok THEN status := ReadEnvironment(c, in, err) END;
+  IF status = Config.Ok THEN status := Config.Load(c, in, result, err) END
+RETURN status
+END Run;
+
+(** Load defaults, then the file, then the environment, then `overrides`. Config.FileMissing if there is no file. `result` changes
+    only on Ok, so after a failed reload the old settings are still there. *)
+PROCEDURE Load*(c: Config.Schema; path: STRING; overrides: Config.Inputs;
+                VAR result: Config.Settings; VAR err: Config.Error): INTEGER;
+RETURN Run(c, path, FALSE, overrides, result, err)
+END Load;
+
+(*! May the user leave out the file? Then use this, and the defaults count. A file that is there still has to be right. *)
+(** The same as Load, but the file may be missing. *)
+PROCEDURE LoadOptional*(c: Config.Schema; path: STRING; overrides: Config.Inputs;
+                        VAR result: Config.Settings; VAR err: Config.Error): INTEGER;
+RETURN Run(c, path, TRUE, overrides, result, err)
+END LoadOptional;
+END Config.System.

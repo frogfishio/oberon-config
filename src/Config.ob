@@ -1,0 +1,801 @@
+(*! Can a setting of your program come from a file, an environment variable or an option on the command line? This puts them
+    together, checks every value, and tells the user in one sentence what to repair. To read the real file and variables call
+    Config.System.Load. *)
+(** Typed settings from defaults, a TOML file, environment variables and the command line. The later one wins.
+
+    Declare the settings in a Schema, load, and read them from the Settings. This module reads nothing itself: every input is handed
+    in, which suits tests. Config.System reads the real file and the real environment.
+
+    A key is made of names joined by dots, such as server.port; in the file that is port in the table [server]. Schema, Inputs and
+    Settings are plain values: assign them, keep them, never close them. *)
+MODULE Config;
+IMPORT TOML, Console := IO.Console, Math, Parse := Text.Parse, Strings := Text, Text.Builder;
+
+CONST
+  (** Done. All others are errors; Explain says what was wrong. *)
+  Ok* = 0;
+  (** The program declares its settings wrongly. This is not the fault of the user. *)
+  InvalidSchema* = 1;
+  (** A value for a setting that is not declared. *)
+  UnknownKey* = 2;
+  (** Two values for one setting in the same layer. *)
+  Duplicate* = 3;
+  (** A required setting got no value. *)
+  Missing* = 4;
+  (** A value is there but empty, and may not be. *)
+  Empty* = 5;
+  (** Not a number, not true or false, and so on. *)
+  WrongType* = 6;
+  (** A number or the length of a text is outside its limits. *)
+  InvalidRange* = 7;
+  (** Not one of the choices. *)
+  InvalidChoice* = 8;
+  (** The file is not TOML. *)
+  Syntax* = 9;
+  (** The file or a variable is not UTF-8. *)
+  InvalidText* = 10;
+  (** Over a limit of this library or of @oberon/toml. *)
+  TooLarge* = 11;
+  (** Out of memory. *)
+  NoSpace* = 12;
+  (** There is no such file. *)
+  FileMissing* = 13;
+  (** The file or a variable is there but cannot be read. *)
+  CannotRead* = 14;
+  (** The program refused something in a section, with Reject. *)
+  Rejected* = 15;
+
+  (* Where a value came from, in rising priority. *)
+  (** Layer: the default in the schema. Each of the next three replaces the ones before. *)
+  FromDefault* = 0;
+  (** Layer: the TOML file. *)
+  FromFile* = 1;
+  (** Layer: an environment variable. *)
+  FromEnvironment* = 2;
+  (** Layer: an override, usually from the command line. *)
+  FromCommandLine* = 3;
+
+  (** The most settings in one schema. *)
+  MaxSettings* = 256;      (* LIMITS.md#settings *)
+  (** The most variables and overrides together. *)
+  MaxSupplied* = 512;      (* LIMITS.md#supplied-values *)
+  (** The most characters in a key or the name of a variable. *)
+  MaxKey* = 256;           (* LIMITS.md#length-of-a-key *)
+  (** The most characters in one variable, override or text. *)
+  MaxValue* = 65536;       (* LIMITS.md#length-of-a-value *)
+  (** The most bytes in the file: 16 MiB. *)
+  MaxFile* = 16777216;     (* LIMITS.md#size-of-the-file *)
+
+  IntegerKind = 1; RealKind = 2; BooleanKind = 3; TextKind = 4; ChoiceKind = 5; SectionKind = 6;
+  MaxShown = 40;           (* Characters of a wrong value that an error repeats. LIMITS.md#shown-characters *)
+
+TYPE
+  (** Where a value came from.
+
+      `layer`: FromDefault, FromFile, FromEnvironment or FromCommandLine.
+      `name`: the file or the variable, "" for the others.
+      `line`, `column`: in the file, from 1; otherwise 0.
+      `index`: which override, from 0 in the order added; otherwise -1. *)
+  Source* = RECORD
+    layer*: INTEGER;
+    name*: STRING;
+    line*, column*: INTEGER;
+    index*: INTEGER
+  END;
+  (** What was wrong. Explain makes a sentence of it.
+
+      `code`: the status that the call returned.
+      `key`: the setting, "" if the error is not about one.
+      `source`: where the wrong value came from. *)
+  Error* = RECORD
+    code*: INTEGER;
+    key*: STRING;
+    source*: Source;
+    reason: STRING;
+    whole: BOOLEAN           (* reason is the sentence of @oberon/toml, which names the place. *)
+  END;
+  (* One value. A Boolean and an Integer are in int, a Choice is in text. *)
+  Item = RECORD
+    key: STRING; kind: INTEGER; secret: BOOLEAN;
+    int: INTEGER; real: REAL; text: STRING; section: TOML.Value; source: Source
+  END;
+  Declaration = RECORD
+    initial: Item; variable, choices: STRING; required: BOOLEAN;
+    low, high: INTEGER; realLow, realHigh: REAL
+  END;
+  (** The settings that a program has. A new one is empty.
+
+      The calls that declare settings have no status. The first mistake is kept, and Check and every load report it as InvalidSchema
+      before anything is read. *)
+  Schema* = RECORD
+    items: ARRAY MaxSettings OF Declaration; count: INTEGER;
+    problem: STRING          (* The first mistake, empty if none. *)
+  END;
+  Supplied = RECORD layer, index: INTEGER; name, value: STRING END;
+  (** Values for the settings: at most one file, variables and overrides, in any order. A new one is empty. *)
+  Inputs* = RECORD
+    fileName: STRING; file: BYTES; hasFile, over: BOOLEAN;
+    items: ARRAY MaxSupplied OF Supplied; count, overrides: INTEGER
+  END;
+  (** The result of a load. Every declared setting has a value that was checked. *)
+  Settings* = RECORD items: ARRAY MaxSettings OF Item; count: INTEGER; fileName: STRING END;
+
+(* ---- Errors ---- *)
+
+(* Text that is safe in one line of a log: no control characters, no marks that change the direction of writing, no more
+   than limit characters. *)
+PROCEDURE Printable(s: STRING; limit: INTEGER): STRING;
+VAR b: Builder.Builder; i, c: INTEGER;
+BEGIN
+  ASSERT(Builder.Init(b, 4 * limit + 3));
+  FOR i := 0 TO Math.Min(LEN(s), limit) - 1 DO
+    c := ORD(s[i]);
+    IF (c < 32) OR (c >= 127) & (c < 160) OR (c = 61CH) OR (c >= 200EH) & (c <= 200FH) OR (c >= 2028H) & (c <= 202EH) OR
+       (c >= 2066H) & (c <= 2069H) THEN c := ORD("?") END;
+    ASSERT(Builder.AppendChar(b, CHR(c)))
+  END;
+  IF LEN(s) > limit THEN ASSERT(Builder.Append(b, "...")) END
+RETURN Builder.Snapshot(b)
+END Printable;
+
+PROCEDURE Where(source: Source): STRING;
+VAR s: STRING;
+BEGIN
+  IF source.layer = FromFile THEN
+    s := Printable(source.name, MaxKey); IF LEN(s) = 0 THEN s := "the file" END;
+    IF source.line > 0 THEN s := s + ", line " + Strings.FromInt(source.line) END
+  ELSIF source.layer = FromEnvironment THEN s := "environment variable " + Printable(source.name, MaxKey)
+  ELSIF source.layer = FromCommandLine THEN s := "the command line"
+  ELSE s := "the default" END
+RETURN s
+END Where;
+
+(** What each status means, in a few words without a capital or a full stop, for a message. For a person Explain says more. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Ok: s := "no error"
+  | InvalidSchema: s := "the program declares its settings wrongly"
+  | UnknownKey: s := "there is no such setting"
+  | Duplicate: s := "the setting is given twice"
+  | Missing: s := "a required setting has no value"
+  | Empty: s := "the value is empty"
+  | WrongType: s := "the value has the wrong type"
+  | InvalidRange: s := "the value is outside its limits"
+  | InvalidChoice: s := "the value is not one of the choices"
+  | Syntax: s := "the file is not valid TOML"
+  | InvalidText: s := "the text is not valid UTF-8"
+  | TooLarge: s := "a size limit was exceeded"
+  | NoSpace: s := "there is not enough memory"
+  | FileMissing: s := "the file does not exist"
+  | CannotRead: s := "the file or the environment cannot be read"
+  | Rejected: s := "the program does not accept the value"
+  ELSE s := "unknown status" END
+RETURN s
+END Describe;
+
+(** The error as one sentence with its place, such as "server.port from environment variable SERVICE_PORT: must be from 1 to 65535,
+    not "70000"". It repeats at most 40 characters of a wrong value, and nothing of a setting that is a Secret. *)
+PROCEDURE Explain*(err: Error): STRING;
+VAR s: STRING;
+BEGIN
+  IF err.code = Ok THEN s := Describe(Ok)
+  ELSIF err.whole THEN s := err.reason
+  ELSIF err.code = InvalidSchema THEN s := Describe(InvalidSchema) + ": " + err.reason
+  ELSE
+    IF LEN(err.key) > 0 THEN
+      s := Printable(err.key, MaxKey);
+      IF err.source.layer # FromDefault THEN s := s + " from " + Where(err.source) END;
+      s := s + ": "
+    ELSIF err.source.layer # FromDefault THEN s := Where(err.source) + ": " END;
+    IF LEN(err.reason) > 0 THEN s := s + err.reason ELSE s := s + Describe(err.code) END
+  END
+RETURN s
+END Explain;
+
+PROCEDURE SetSource(VAR source: Source; layer: INTEGER; name: STRING; line, index: INTEGER);
+BEGIN
+  source.layer := layer; source.name := name; source.line := line; source.column := 0; source.index := index
+END SetSource;
+
+(** For modules that supply inputs in their own way: fill `err` with a failure of a file or a variable. `layer` is FromFile or
+    FromEnvironment, `name` the file or the variable, and `reason` the end of the sentence, or "" for that of Describe. *)
+PROCEDURE Fail*(VAR err: Error; code, layer: INTEGER; name, reason: STRING);
+VAR blank: Error;
+BEGIN
+  err := blank; err.code := code; err.reason := reason; SetSource(err.source, layer, name, 0, -1)
+END Fail;
+
+PROCEDURE Refuse(VAR err: Error; code: INTEGER; key: STRING; source: Source; reason: STRING): INTEGER;
+BEGIN err.code := code; err.key := key; err.source := source; err.reason := reason; err.whole := FALSE
+RETURN code
+END Refuse;
+
+(* ---- Declaring settings ---- *)
+
+(* Only the first mistake is kept. Load and Check report it. *)
+PROCEDURE Blame(VAR c: Schema; problem: STRING);
+BEGIN IF LEN(c.problem) = 0 THEN c.problem := problem END
+END Blame;
+
+PROCEDURE Find(c: Schema; key: STRING): INTEGER;
+VAR i, found: INTEGER;
+BEGIN
+  i := 0; found := -1;
+  WHILE (found < 0) & (i < c.count) DO IF c.items[i].initial.key = key THEN found := i END; INC(i) END
+RETURN found
+END Find;
+
+PROCEDURE Letter(ch: CHAR): BOOLEAN;
+RETURN (ch >= "a") & (ch <= "z") OR (ch >= "A") & (ch <= "Z") OR (ch = "_")
+END Letter;
+
+PROCEDURE Digit(ch: CHAR): BOOLEAN;
+RETURN (ch >= "0") & (ch <= "9")
+END Digit;
+
+(* Names of letters, digits, - and _, joined by single dots. *)
+PROCEDURE ValidKey(key: STRING): BOOLEAN;
+VAR i: INTEGER; ok, dot: BOOLEAN;
+BEGIN
+  ok := (LEN(key) > 0) & (LEN(key) <= MaxKey); dot := TRUE; i := 0;
+  WHILE ok & (i < LEN(key)) DO
+    IF key[i] = "." THEN ok := ~dot; dot := TRUE
+    ELSE ok := Letter(key[i]) OR Digit(key[i]) OR (key[i] = "-"); dot := FALSE END;
+    INC(i)
+  END
+RETURN ok & ~dot
+END ValidKey;
+
+PROCEDURE ValidVariable(name: STRING): BOOLEAN;
+VAR i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (LEN(name) > 0) & (LEN(name) <= MaxKey); i := 0;
+  WHILE ok & (i < LEN(name)) DO ok := Letter(name[i]) OR (i > 0) & Digit(name[i]); INC(i) END
+RETURN ok
+END ValidVariable;
+
+PROCEDURE Declare(VAR c: Schema; d: Declaration; key: STRING; kind: INTEGER);
+VAR i: INTEGER; other, name: STRING; clash: BOOLEAN;
+BEGIN
+  name := Printable(key, MaxKey); clash := FALSE;
+  IF ~ValidKey(key) THEN Blame(c, "\"" + name + "\" is not a valid key")
+  ELSIF Find(c, key) >= 0 THEN Blame(c, name + " is declared twice")
+  ELSIF c.count = MaxSettings THEN Blame(c, "there are more than " + Strings.FromInt(MaxSettings) + " settings")
+  ELSE
+    (* In TOML, a and a.b cannot both be there: a is a value or a table. *)
+    FOR i := 0 TO c.count - 1 DO
+      other := c.items[i].initial.key;
+      IF Strings.StartsWith(key, other + ".") OR Strings.StartsWith(other, key + ".") THEN
+        clash := TRUE; Blame(c, name + " and " + other + " cannot both be settings")
+      END
+    END;
+    IF ~clash THEN
+      c.items[c.count] := d; c.items[c.count].initial.key := key; c.items[c.count].initial.kind := kind;
+      SetSource(c.items[c.count].initial.source, FromDefault, "", 0, -1);
+      INC(c.count)
+    END
+  END
+END Declare;
+
+PROCEDURE WrongLimits(VAR c: Schema; key: STRING);
+BEGIN Blame(c, "the limits of " + Printable(key, MaxKey) + " are not valid")
+END WrongLimits;
+
+(** Declare a whole number from `low` through `high`. *)
+PROCEDURE Integer*(VAR c: Schema; key: STRING; default, low, high: INTEGER);
+VAR d: Declaration;
+BEGIN
+  IF low > high THEN WrongLimits(c, key) END;
+  d.initial.int := default; d.low := low; d.high := high; Declare(c, d, key, IntegerKind)
+END Integer;
+
+(** Declare a number from `low` through `high`. In the file it can also be written without a point. *)
+PROCEDURE Real*(VAR c: Schema; key: STRING; default, low, high: REAL);
+VAR d: Declaration;
+BEGIN
+  IF ~Math.IsFinite(low) OR ~Math.IsFinite(high) OR (low > high) THEN WrongLimits(c, key) END;
+  d.initial.real := default; d.realLow := low; d.realHigh := high; Declare(c, d, key, RealKind)
+END Real;
+
+(** Declare a setting that is true or false. In variables and overrides also 1 and 0. *)
+PROCEDURE Boolean*(VAR c: Schema; key: STRING; default: BOOLEAN);
+VAR d: Declaration;
+BEGIN d.initial.int := ORD(default); Declare(c, d, key, BooleanKind)
+END Boolean;
+
+(** Declare a text of `shortest` through `longest` characters, at most MaxValue. With 0 for `shortest` it may be empty. *)
+PROCEDURE Text*(VAR c: Schema; key, default: STRING; shortest, longest: INTEGER);
+VAR d: Declaration;
+BEGIN
+  IF (shortest < 0) OR (shortest > longest) OR (longest > MaxValue) THEN WrongLimits(c, key) END;
+  d.initial.text := default; d.low := shortest; d.high := longest; Declare(c, d, key, TextKind)
+END Text;
+
+(* TRUE if value is one of the choices, which are separated by |. *)
+PROCEDURE Listed(choices, value: STRING): BOOLEAN;
+RETURN (LEN(value) > 0) & (Strings.Find(value, "|") < 0) & Strings.Contains("|" + choices + "|", "|" + value + "|")
+END Listed;
+
+(** Declare a text that has to be one of `choices`, a list such as "debug|info|warning". *)
+PROCEDURE Choice*(VAR c: Schema; key, default, choices: STRING);
+VAR d: Declaration; rest, item, tail: STRING; ok, more: BOOLEAN;
+BEGIN
+  ok := LEN(choices) <= MaxValue; rest := choices; more := TRUE;
+  WHILE ok & more DO
+    more := Strings.Cut(rest, "|", item, tail);
+    IF ~more THEN item := rest; tail := "" END;
+    ok := (LEN(item) > 0) & ~Listed(tail, item); rest := tail
+  END;
+  IF ~ok THEN Blame(c, "the choices of " + Printable(key, MaxKey) + " are empty or repeated") END;
+  d.initial.text := default; d.choices := choices; Declare(c, d, key, ChoiceKind)
+END Choice;
+
+(** Declare a table or an array whose contents the program reads and checks itself, for example a list of routes. Only the file can
+    hold it. See GetSection and Reject. *)
+PROCEDURE Section*(VAR c: Schema; key: STRING);
+VAR d: Declaration;
+BEGIN Declare(c, d, key, SectionKind)
+END Section;
+
+(* The setting a modifier is about, or -1 after noting the mistake. *)
+PROCEDURE Declared(VAR c: Schema; key: STRING): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  i := Find(c, key);
+  IF i < 0 THEN Blame(c, "\"" + Printable(key, MaxKey) + "\" is not declared before it is used") END
+RETURN i
+END Declared;
+
+(** Let a setting that is declared also come from this environment variable. Each setting can have one. *)
+PROCEDURE Environment*(VAR c: Schema; key, variable: STRING);
+VAR i, k: INTEGER; name: STRING;
+BEGIN
+  name := Printable(variable, MaxKey); i := Declared(c, key);
+  IF ~ValidVariable(variable) THEN Blame(c, "\"" + name + "\" is not a valid variable name")
+  ELSIF i >= 0 THEN
+    IF c.items[i].initial.kind = SectionKind THEN Blame(c, key + " is a section, which no environment variable can hold") END;
+    IF LEN(c.items[i].variable) > 0 THEN Blame(c, key + " has two environment variables") END;
+    FOR k := 0 TO c.count - 1 DO
+      IF (k # i) & (c.items[k].variable = variable) THEN
+        Blame(c, "environment variable " + name + " is used for " + c.items[k].initial.key + " and " + key)
+      END
+    END;
+    c.items[i].variable := variable
+  END
+END Environment;
+
+(*! Is it a password or a token? Call this for it, or a wrong value can end up in an error message or a log. *)
+(** Never show the value of this setting: not in Explain and not in Show. GetText still gives it. *)
+PROCEDURE Secret*(VAR c: Schema; key: STRING);
+VAR i: INTEGER;
+BEGIN i := Declared(c, key); IF i >= 0 THEN c.items[i].initial.secret := TRUE END
+END Secret;
+
+(** Some layer must give this setting a value; otherwise the load is Missing. Its default is neither used nor checked. *)
+PROCEDURE Required*(VAR c: Schema; key: STRING);
+VAR i: INTEGER;
+BEGIN i := Declared(c, key); IF i >= 0 THEN c.items[i].required := TRUE END
+END Required;
+
+(** The environment variables that the schema names, for a program that fetches them itself. Start with `index` 0 and call it until it
+    returns FALSE. *)
+PROCEDURE NextVariable*(c: Schema; VAR index: INTEGER; VAR name: STRING): BOOLEAN;
+VAR found: BOOLEAN;
+BEGIN
+  found := FALSE; IF index < 0 THEN index := 0 END;
+  WHILE ~found & (index < c.count) DO
+    IF LEN(c.items[index].variable) > 0 THEN name := c.items[index].variable; found := TRUE END;
+    INC(index)
+  END
+RETURN found
+END NextVariable;
+
+(* ---- Supplying values ---- *)
+
+(** The same as SetFile for the bytes of the file. *)
+PROCEDURE SetFileBytes*(VAR in: Inputs; name: STRING; data: BYTES);
+BEGIN in.fileName := name; in.file := data; in.hasFile := TRUE
+END SetFileBytes;
+
+(** Hand in the content of the TOML file. A second one replaces the first. `name` is only used in errors and by Origin. *)
+PROCEDURE SetFile*(VAR in: Inputs; name, text: STRING);
+BEGIN SetFileBytes(in, name, Strings.Encode(text))
+END SetFile;
+
+(** Make the inputs empty again. *)
+PROCEDURE Reset*(VAR in: Inputs);
+VAR blank: Inputs;
+BEGIN in := blank
+END Reset;
+
+(* One too many is not dropped in silence: Load refuses the inputs. *)
+PROCEDURE Add(VAR in: Inputs; layer, index: INTEGER; name, value: STRING);
+BEGIN
+  IF in.count = MaxSupplied THEN in.over := TRUE
+  ELSE
+    in.items[in.count].layer := layer; in.items[in.count].index := index;
+    in.items[in.count].name := name; in.items[in.count].value := value; INC(in.count)
+  END
+END Add;
+
+(** Hand in an environment variable. One that the schema does not name is ignored. *)
+PROCEDURE AddVariable*(VAR in: Inputs; name, value: STRING);
+BEGIN Add(in, FromEnvironment, -1, name, value)
+END AddVariable;
+
+(** Hand in a value for a key, such as "9002" for server.port from the option --port 9002. It wins over all other layers. A key that
+    is not declared is an error. *)
+PROCEDURE AddOverride*(VAR in: Inputs; key, value: STRING);
+BEGIN Add(in, FromCommandLine, in.overrides, key, value); INC(in.overrides)
+END AddOverride;
+
+(* ---- Checking one value ---- *)
+
+PROCEDURE Instead(v: Item; text: STRING): STRING;
+VAR s: STRING;
+BEGIN IF ~v.secret THEN s := ", not \"" + Printable(text, MaxShown) + "\"" END
+RETURN s
+END Instead;
+
+PROCEDURE Limits(d: Declaration): STRING;
+VAR s: STRING;
+BEGIN
+  IF d.initial.kind = RealKind THEN
+    s := "must be from " + Strings.FromReal(d.realLow) + " to " + Strings.FromReal(d.realHigh)
+  ELSE s := "must be from " + Strings.FromInt(d.low) + " to " + Strings.FromInt(d.high) END
+RETURN s
+END Limits;
+
+(* v has the right type. Is the value itself allowed? *)
+PROCEDURE Accept(d: Declaration; v: Item; VAR err: Error): INTEGER;
+VAR status: INTEGER; s, list: STRING;
+BEGIN
+  status := Ok;
+  CASE v.kind OF
+    IntegerKind:
+      IF (v.int < d.low) OR (v.int > d.high) THEN
+        status := Refuse(err, InvalidRange, v.key, v.source, Limits(d) + Instead(v, Strings.FromInt(v.int)))
+      END
+  | RealKind:
+      IF ~Math.IsFinite(v.real) THEN status := Refuse(err, InvalidRange, v.key, v.source, Limits(d))
+      ELSIF (v.real < d.realLow) OR (v.real > d.realHigh) THEN
+        status := Refuse(err, InvalidRange, v.key, v.source, Limits(d) + Instead(v, Strings.FromReal(v.real)))
+      END
+  | BooleanKind, SectionKind:
+  | TextKind:
+      IF (LEN(v.text) = 0) & (d.low > 0) THEN status := Refuse(err, Empty, v.key, v.source, "must not be empty")
+      ELSIF (LEN(v.text) < d.low) OR (LEN(v.text) > d.high) THEN
+        s := Limits(d) + " characters long";
+        IF ~v.secret THEN s := s + ", not " + Strings.FromInt(LEN(v.text)) END;
+        status := Refuse(err, InvalidRange, v.key, v.source, s)
+      END
+  | ChoiceKind:
+      IF LEN(v.text) = 0 THEN status := Refuse(err, Empty, v.key, v.source, "must not be empty")
+      ELSIF ~Listed(d.choices, v.text) THEN
+        ASSERT(Strings.Replace(d.choices, "|", ", ", list));
+        status := Refuse(err, InvalidChoice, v.key, v.source,
+                         "must be one of " + Printable(list, MaxKey) + Instead(v, v.text))
+      END
+  END
+RETURN status
+END Accept;
+
+(** Whether the schema is free of mistakes: Ok or InvalidSchema. Every load asks the same first, so this is for tests. *)
+PROCEDURE Check*(c: Schema; VAR err: Error): INTEGER;
+VAR i, status: INTEGER; blank, why: Error; problem: STRING;
+BEGIN
+  problem := c.problem; i := 0;
+  WHILE (LEN(problem) = 0) & (i < c.count) DO
+    IF ~c.items[i].required THEN
+      status := Accept(c.items[i], c.items[i].initial, why);
+      IF status # Ok THEN problem := "the default of " + c.items[i].initial.key + " " + why.reason END
+    END;
+    INC(i)
+  END;
+  err := blank; status := Ok;
+  IF LEN(problem) > 0 THEN err.code := InvalidSchema; err.reason := problem; status := InvalidSchema END
+RETURN status
+END Check;
+
+(* ---- Layers of text: variables and overrides ---- *)
+
+PROCEDURE FromText(d: Declaration; text: STRING; VAR v: Item; VAR err: Error): INTEGER;
+VAR status, parsed, at: INTEGER; low: STRING;
+BEGIN
+  status := Ok;
+  IF v.kind = SectionKind THEN status := Refuse(err, WrongType, v.key, v.source, "a section can only be in the file")
+  ELSIF LEN(text) > MaxValue THEN
+    status := Refuse(err, TooLarge, v.key, v.source,
+                     "the value is longer than " + Strings.FromInt(MaxValue) + " characters")
+  ELSIF (LEN(text) = 0) & (v.kind # TextKind) THEN status := Refuse(err, Empty, v.key, v.source, "must not be empty")
+  ELSIF v.kind = IntegerKind THEN
+    parsed := Strings.ParseInt(text, v.int, at);
+    IF parsed = Parse.Overflow THEN
+      status := Refuse(err, InvalidRange, v.key, v.source, Limits(d) + Instead(v, text))
+    ELSIF parsed # Parse.Ok THEN
+      status := Refuse(err, WrongType, v.key, v.source, "must be a whole number" + Instead(v, text))
+    END
+  ELSIF v.kind = RealKind THEN
+    parsed := Strings.ParseReal(text, v.real, at);
+    IF parsed = Parse.Overflow THEN
+      status := Refuse(err, InvalidRange, v.key, v.source, Limits(d) + Instead(v, text))
+    ELSIF parsed # Parse.Ok THEN
+      status := Refuse(err, WrongType, v.key, v.source, "must be a number" + Instead(v, text))
+    END
+  ELSIF v.kind = BooleanKind THEN
+    IF LEN(text) <= 5 THEN low := Strings.LowerASCII(text) END;   (* LIMITS.md#longest-word *)
+    IF (low = "true") OR (low = "1") THEN v.int := 1
+    ELSIF (low = "false") OR (low = "0") THEN v.int := 0
+    ELSE status := Refuse(err, WrongType, v.key, v.source, "must be true, false, 1 or 0" + Instead(v, text)) END
+  ELSE v.text := text END;
+  IF status = Ok THEN status := Accept(d, v, err) END
+RETURN status
+END FromText;
+
+(* A new value for a setting, which must not have one from this layer yet. *)
+PROCEDURE Replace(d: Declaration; old: Item; source: Source; VAR v: Item; VAR err: Error): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  v := d.initial; v.source := source; status := Ok;
+  IF old.source.layer = source.layer THEN status := Refuse(err, Duplicate, v.key, source, "it is given twice") END
+RETURN status
+END Replace;
+
+PROCEDURE ApplySupplied(c: Schema; in: Inputs; layer: INTEGER; VAR s: Settings; VAR err: Error): INTEGER;
+VAR i, k, status: INTEGER; source: Source; v: Item;
+BEGIN
+  status := Ok; i := 0;
+  WHILE (status = Ok) & (i < in.count) DO
+    IF in.items[i].layer = layer THEN
+      IF layer = FromCommandLine THEN
+        k := Find(c, in.items[i].name); SetSource(source, layer, "", 0, in.items[i].index);
+        IF k < 0 THEN status := Refuse(err, UnknownKey, in.items[i].name, source, Describe(UnknownKey)) END
+      ELSE
+        k := c.count - 1; WHILE (k >= 0) & (c.items[k].variable # in.items[i].name) DO DEC(k) END;
+        IF LEN(in.items[i].name) = 0 THEN k := -1 END;
+        SetSource(source, layer, in.items[i].name, 0, -1)
+      END;
+      IF k >= 0 THEN
+        status := Replace(c.items[k], s.items[k], source, v, err);
+        IF status = Ok THEN status := FromText(c.items[k], in.items[i].value, v, err) END;
+        IF status = Ok THEN s.items[k] := v END
+      END
+    END;
+    INC(i)
+  END
+RETURN status
+END ApplySupplied;
+
+(* ---- The file ---- *)
+
+(* The text is not TOML, or over a limit. No setting is known then. *)
+PROCEDURE NotRead(why: TOML.Error; VAR err: Error): INTEGER;
+VAR source: Source; code: INTEGER;
+BEGIN
+  SetSource(source, FromFile, why.name, why.line, -1); source.column := why.column;
+  CASE why.code OF
+    TOML.Duplicate: code := Duplicate
+  | TOML.InvalidUTF8: code := InvalidText
+  | TOML.Overflow: code := InvalidRange
+  | TOML.TooLarge: code := TooLarge
+  | TOML.NoSpace: code := NoSpace
+  ELSE code := Syntax END;
+  code := Refuse(err, code, why.key, source, TOML.Explain(why)); err.whole := TRUE
+RETURN code
+END NotRead;
+
+(* item is where a setting is declared. A type is never guessed, but a whole
+   number is also a number. *)
+PROCEDURE FromTOML(d: Declaration; item: TOML.Value; VAR v: Item; VAR err: Error): INTEGER;
+VAR status, found: INTEGER; want: STRING; flag: BOOLEAN;
+BEGIN
+  status := Ok; found := TOML.Kind(item);
+  CASE v.kind OF
+    IntegerKind: IF TOML.GetInt(item, "", v.int) # TOML.Ok THEN want := "a whole number" END
+  | RealKind:
+      IF found = TOML.Integer THEN ASSERT(TOML.GetInt(item, "", v.int) = TOML.Ok); v.real := FLT(v.int)
+      ELSIF TOML.GetReal(item, "", v.real) # TOML.Ok THEN want := "a number" END
+  | BooleanKind:
+      IF TOML.GetBool(item, "", flag) = TOML.Ok THEN v.int := ORD(flag) ELSE want := "true or false, without quotes" END
+  | TextKind, ChoiceKind: IF TOML.GetText(item, "", v.text) # TOML.Ok THEN want := "text in quotes" END
+  | SectionKind: IF (found = TOML.Map) OR (found = TOML.Array) THEN v.section := item ELSE want := "a table or an array" END
+  END;
+  IF LEN(want) > 0 THEN
+    status := Refuse(err, WrongType, v.key, v.source, "must be " + want + ", not " + TOML.KindName(found))
+  ELSE status := Accept(d, v, err) END
+RETURN status
+END FromTOML;
+
+(* Is path a table with settings in it? *)
+PROCEDURE Holds(c: Schema; path: STRING): BOOLEAN;
+VAR i: INTEGER; start: STRING;
+BEGIN
+  start := path + "."; i := 0; WHILE (i < c.count) & ~Strings.StartsWith(c.items[i].initial.key, start) DO INC(i) END
+RETURN i < c.count
+END Holds;
+
+(* Read the settings of one table and of those in it. Tables can come in any
+   order, so all are read, and err keeps the error that is first in the file.
+   The recursion goes no deeper than the declared keys. *)
+PROCEDURE ApplyTable(c: Schema; name: STRING; table: TOML.Value; VAR s: Settings; VAR err: Error);
+VAR item: TOML.Value; source: Source; v: Item; why: Error; path: STRING; i, k, status: INTEGER;
+BEGIN
+  i := 0;
+  WHILE TOML.Next(table, i, item) DO
+    SetSource(source, FromFile, name, TOML.Line(item), -1); source.column := TOML.Column(item);
+    path := TOML.Path(item); k := Find(c, path); status := Ok;
+    IF k >= 0 THEN
+      v := c.items[k].initial; v.source := source; status := FromTOML(c.items[k], item, v, why);
+      IF status = Ok THEN s.items[k] := v END
+    ELSIF ~Holds(c, path) THEN status := Refuse(why, UnknownKey, path, source, Describe(UnknownKey))
+    ELSIF TOML.Kind(item) = TOML.Map THEN ApplyTable(c, name, item, s, err)
+    ELSE status := Refuse(why, WrongType, path, source, "must be a table, not " + TOML.KindName(TOML.Kind(item))) END;
+    IF (status # Ok) & ((err.code = Ok) OR (source.line < err.source.line) OR
+       (source.line = err.source.line) & (source.column < err.source.column)) THEN err := why END
+  END
+END ApplyTable;
+
+PROCEDURE ApplyFile(c: Schema; in: Inputs; VAR s: Settings; VAR err: Error): INTEGER;
+VAR doc: TOML.Value; why: TOML.Error; limits: TOML.Limits; status: INTEGER;
+BEGIN
+  TOML.Defaults(limits); limits.bytes := MaxFile;
+  IF TOML.ParseBytesWithin(in.file, limits, doc, why) = TOML.Ok THEN ApplyTable(c, in.fileName, doc, s, err); status := err.code
+  ELSE
+    why.name := in.fileName; IF LEN(why.name) = 0 THEN why.name := "the file" END;
+    status := NotRead(why, err)
+  END
+RETURN status
+END ApplyFile;
+
+(* ---- Loading ---- *)
+
+(** Put all layers together and check them. Every value that was handed in is checked, also one that a higher layer replaces. `result`
+    changes only on Ok, so after a failed reload the old settings are still there. `err` says what was wrong otherwise. *)
+PROCEDURE Load*(c: Schema; in: Inputs; VAR result: Settings; VAR err: Error): INTEGER;
+VAR s: Settings; e: Error; none: Source; i, status: INTEGER; hint: STRING;
+BEGIN
+  status := Check(c, e); none.index := -1;
+  IF (status = Ok) & in.over THEN
+    status := Refuse(e, TooLarge, "", none, "more than " + Strings.FromInt(MaxSupplied) + " values are supplied")
+  END;
+  IF status = Ok THEN
+    s.count := c.count; FOR i := 0 TO c.count - 1 DO s.items[i] := c.items[i].initial END;
+    IF in.hasFile THEN s.fileName := in.fileName; status := ApplyFile(c, in, s, e) END
+  END;
+  IF status = Ok THEN status := ApplySupplied(c, in, FromEnvironment, s, e) END;
+  IF status = Ok THEN status := ApplySupplied(c, in, FromCommandLine, s, e) END;
+  i := 0;
+  WHILE (status = Ok) & (i < c.count) DO
+    IF c.items[i].required & (s.items[i].source.layer = FromDefault) THEN
+      IF LEN(c.items[i].variable) > 0 THEN hint := ", for example from environment variable " + c.items[i].variable END;
+      status := Refuse(e, Missing, c.items[i].initial.key, none, "a value is required" + hint)
+    END;
+    INC(i)
+  END;
+  IF status = Ok THEN result := s END;
+  err := e
+RETURN status
+END Load;
+
+(* ---- Reading settings ----
+   After a load every declared setting has a valid value. So asking for a
+   setting that is not declared, or for another type, is a mistake in the
+   program. It prints one line that names the key, and stops the program. *)
+
+PROCEDURE Index(s: Settings; key: STRING): INTEGER;
+VAR i, found: INTEGER;
+BEGIN
+  i := 0; found := -1;
+  WHILE (found < 0) & (i < s.count) DO IF s.items[i].key = key THEN found := i END; INC(i) END
+RETURN found
+END Index;
+
+(** Whether there is a setting with this key. For a key that comes from outside: the other calls stop the program if it is unknown. *)
+PROCEDURE Has*(s: Settings; key: STRING): BOOLEAN;
+RETURN Index(s, key) >= 0
+END Has;
+
+(* A mistake in the program: say what it is, then trap. *)
+PROCEDURE Stop(key, problem: STRING);
+BEGIN
+  IF Console.ErrorLine("Config: the setting \"" + Printable(key, MaxKey) + "\" " + problem) = 0 THEN END;
+  ASSERT(FALSE)   (* See the line above on stderr. *)
+END Stop;
+
+PROCEDURE Known(s: Settings; key: STRING): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  i := Index(s, key);
+  IF s.count = 0 THEN Stop(key, "is read, but no settings are loaded") ELSIF i < 0 THEN Stop(key, "is not declared") END
+RETURN i
+END Known;
+
+(** The value of an Integer.
+
+    This and the other calls that read a setting have no status. They stop the program, with a line on stderr that names the key, if
+    it is not declared, has another type, or nothing was loaded: that is a mistake in the program. *)
+PROCEDURE GetInt*(s: Settings; key: STRING): INTEGER;
+VAR i: INTEGER;
+BEGIN i := Known(s, key); IF s.items[i].kind # IntegerKind THEN Stop(key, "is not an Integer") END
+RETURN s.items[i].int
+END GetInt;
+
+(** The value of a Real. Stops the program like GetInt. *)
+PROCEDURE GetReal*(s: Settings; key: STRING): REAL;
+VAR i: INTEGER;
+BEGIN i := Known(s, key); IF s.items[i].kind # RealKind THEN Stop(key, "is not a Real") END
+RETURN s.items[i].real
+END GetReal;
+
+(** The value of a Boolean. Stops the program like GetInt. *)
+PROCEDURE GetBool*(s: Settings; key: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := Known(s, key); IF s.items[i].kind # BooleanKind THEN Stop(key, "is not a Boolean") END
+RETURN s.items[i].int = 1
+END GetBool;
+
+(** The value of a Text or a Choice, also of a Secret one. Stops the program like GetInt. *)
+PROCEDURE GetText*(s: Settings; key: STRING): STRING;
+VAR i: INTEGER;
+BEGIN
+  i := Known(s, key);
+  IF (s.items[i].kind # TextKind) & (s.items[i].kind # ChoiceKind) THEN Stop(key, "is not a Text or a Choice") END
+RETURN s.items[i].text
+END GetText;
+
+(** The table or the array of a Section, to read with TOML. It is empty if the file has none; then TOML.Next finds nothing. Keys and
+    types in it were not checked. Stops the program like GetInt. *)
+PROCEDURE GetSection*(s: Settings; key: STRING; VAR value: TOML.Value);
+VAR i: INTEGER;
+BEGIN
+  i := Known(s, key); IF s.items[i].kind # SectionKind THEN Stop(key, "is not a Section") END;
+  value := s.items[i].section
+END GetSection;
+
+(** Report a mistake in a section, in the style of Load. `item` is the wrong value, or the table that lacks one. The error tells its
+    place but not its value; do not put that into `reason` if it could be a secret. The result is Rejected. *)
+PROCEDURE Reject*(s: Settings; item: TOML.Value; reason: STRING; VAR err: Error): INTEGER;
+VAR source: Source;
+BEGIN
+  SetSource(source, FromFile, s.fileName, TOML.Line(item), -1); source.column := TOML.Column(item)
+RETURN Refuse(err, Rejected, TOML.Path(item), source, Printable(reason, MaxValue))
+END Reject;
+
+(** The value of any setting as text for people. A Secret is "(secret)", and a section only its kind, such as "an array". Stops the
+    program if there is no such setting. *)
+PROCEDURE Show*(s: Settings; key: STRING): STRING;
+VAR i: INTEGER; text: STRING;
+BEGIN
+  i := Known(s, key);
+  IF s.items[i].secret THEN text := "(secret)"
+  ELSIF s.items[i].kind = IntegerKind THEN text := Strings.FromInt(s.items[i].int)
+  ELSIF s.items[i].kind = RealKind THEN text := Strings.FromReal(s.items[i].real)
+  ELSIF s.items[i].kind = BooleanKind THEN text := Strings.FromBool(s.items[i].int = 1)
+  ELSIF s.items[i].kind = SectionKind THEN text := TOML.KindName(TOML.Kind(s.items[i].section))
+  ELSE text := Printable(s.items[i].text, MaxValue) END
+RETURN text
+END Show;
+
+(** Where the value came from, for people, such as "service.toml, line 3". Stops the program if there is no such setting. *)
+PROCEDURE Origin*(s: Settings; key: STRING): STRING;
+RETURN Where(s.items[Known(s, key)].source)
+END Origin;
+
+(** Where the value came from, for a program. Stops the program if there is no such setting. *)
+PROCEDURE GetSource*(s: Settings; key: STRING; VAR source: Source);
+BEGIN source := s.items[Known(s, key)].source
+END GetSource;
+
+(** The number of settings, 0 if nothing was loaded. *)
+PROCEDURE Count*(s: Settings): INTEGER;
+RETURN s.count
+END Count;
+
+(** The key of a setting, in the order declared. `index` has to be from 0 to Count - 1; otherwise the program stops. *)
+PROCEDURE KeyAt*(s: Settings; index: INTEGER): STRING;
+BEGIN ASSERT((index >= 0) & (index < s.count))
+RETURN s.items[index].key
+END KeyAt;
+END Config.

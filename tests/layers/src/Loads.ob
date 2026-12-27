@@ -1,0 +1,347 @@
+MODULE Loads;
+(* Loads made from a seed, and what each has to give, by a model of the layering that
+   shares nothing with src/Config.ob. No file is read for it: a file is made of
+   literals whose meaning is in the tables below, and its maker notes the line of
+   every key and table. The files have their tables in any order, inline tables, and
+   dotted, quoted and escaped keys. *)
+IMPORT Random, Text;
+
+CONST
+  Settings = 7; Places = 60; Most = 16;
+  Arrow = "\u{2192}";
+
+  (* What may stand in a variable or an override and in a file, and after the arrow
+     what it is, or ! and the status. *)
+  WordInt = "1→1¦65535→65535¦+80→80¦0443→443¦9000→9000";
+  WordReal = "0→0.0¦-2→-2.0¦1000→1000.0¦0.1→0.1¦2.5e1→25.0¦1e-3→0.001¦999.999→999.999";
+  WordBool = "true→true¦false→false¦TRUE→true¦False→false¦1→true¦0→false";
+  WordText = "a→a¦x = 1→x = 1¦h.\u{e9}\u{20ac}→h.\u{e9}\u{20ac}";
+  WordChoice = "debug→debug¦info→info¦warning→warning";
+  WordSection = "x→!WrongType";
+  NoInt = "0→!InvalidRange¦65536→!InvalidRange¦-1→!InvalidRange¦9223372036854775808→!InvalidRange¦x→!WrongType¦80 →!WrongType¦1.0→!WrongType¦0x10→!WrongType";
+  NoReal = "-2.0001→!InvalidRange¦1000.1→!InvalidRange¦1e999→!InvalidRange¦inf→!WrongType¦nan→!WrongType¦.→!WrongType¦x→!WrongType";
+  NoBool = "yes→!WrongType¦on→!WrongType¦2→!WrongType¦true →!WrongType¦truetrue→!WrongType";
+  NoText = "thirteen char→!InvalidRange";
+  NoChoice = "Info→!InvalidChoice¦loud→!InvalidChoice¦info|debug→!InvalidChoice¦debu→!InvalidChoice";
+  NoSection = "1→!WrongType¦[]→!WrongType";
+  FileInt = "1→1¦65535→65535¦+80→80¦9_000→9000¦0x1F90→8080";
+  FileReal = "0→0.0¦-2→-2.0¦1000→1000.0¦2→2.0¦2.5→2.5¦-1.5e0→-1.5¦1_0.25→10.25¦999.999→999.999¦1e-7→1e-7¦0.1→0.1";
+  FileBool = "true→true¦false→false";
+  FileText = "\"a\"→a¦'b # c'→b # c¦\"\\u00e9\"→\u{e9}¦\"\"\"\\\n  b\"\"\"→b¦'''\nx\n'''→x\n";
+  FileChoice = "\"debug\"→debug¦'warning'→warning";
+  FileSection = "[]→an array of 0¦{}→a table of 0¦[1, 2]→an array of 2¦{port = 1, x = {y = 2}}→a table of 2¦[{path = \"/\"}, {}, {path = 1}]→an array of 3";
+  BadInt = "0→!InvalidRange¦65536→!InvalidRange¦\"80\"→!WrongType¦true→!WrongType¦80.0→!WrongType¦[80]→!WrongType¦{x = 1}→!WrongType";
+  BadReal = "-3→!InvalidRange¦1001→!InvalidRange¦1000.0001→!InvalidRange¦-2.1→!InvalidRange¦inf→!InvalidRange¦-inf→!InvalidRange¦nan→!InvalidRange¦\"1\"→!WrongType¦false→!WrongType¦1979-05-27→!WrongType";
+  BadBool = "1→!WrongType¦\"true\"→!WrongType¦''→!WrongType";
+  BadText = "\"thirteen char\"→!InvalidRange¦5→!WrongType¦true→!WrongType¦[\"a\"]→!WrongType¦07:32:00→!WrongType";
+  BadChoice = "\"Info\"→!InvalidChoice¦1→!WrongType¦false→!WrongType¦\"info|debug\"→!InvalidChoice";
+  BadSection = "1→!WrongType¦\"[]\"→!WrongType¦false→!WrongType¦1979-05-27→!WrongType";
+  (* A key that nobody declared, the literal, and the name that the error has. *)
+  Strangers = "server.prot→1→server.prot¦server.tls.on→true→server.tls.on¦serber.port→1→serber¦nope→1→nope¦log.level2→'info'→log.level2";
+
+TYPE
+  Item = RECORD path, literal, means, blame: STRING END;       (* blame is the key that an error names. *)
+  Place = RECORD path: STRING; line, order: INTEGER END;
+  Maker* = RECORD r: Random.State END;
+  File = RECORD text: STRING; lines, placeCount: INTEGER; places: ARRAY Places OF Place; repeated: STRING; again: INTEGER END;
+  Part = RECORD kind: INTEGER; name: STRING; count: INTEGER; items: ARRAY Most OF Item END;
+  Load* = RECORD file*, variables*, overrides*, want*: STRING; good*: BOOLEAN END;      (* file is "-" for none. *)
+
+PROCEDURE Start*(VAR m: Maker; seed: INTEGER);
+BEGIN Random.Seed(m.r, seed)
+END Start;
+
+PROCEDURE Below(VAR m: Maker; n: INTEGER): INTEGER;
+RETURN (Random.Next(m.r) DIV 1024) MOD n
+END Below;
+
+PROCEDURE Chance(VAR m: Maker; percent: INTEGER): BOOLEAN;
+RETURN Below(m, 100) < percent
+END Chance;
+
+(* One of the texts between the marks. *)
+PROCEDURE Pick(VAR m: Maker; list: STRING): STRING;
+VAR i, n: INTEGER; s: STRING;
+BEGIN
+  n := 1; FOR i := 0 TO LEN(list) - 1 DO INC(n, ORD(list[i] = "\u{a6}")) END;
+  n := Below(m, n);
+  FOR i := 0 TO LEN(list) - 1 DO IF list[i] = "\u{a6}" THEN DEC(n) ELSIF n = 0 THEN s := s + STR(list[i]) END END
+RETURN s
+END Pick;
+
+(* ---- The settings, as Main declares them ---- *)
+
+PROCEDURE Key(i: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE i OF 0: s := "server.port" | 1: s := "server.timeout" | 2: s := "server.tls.verify" | 3: s := "server.host" | 4: s := "log.level" | 5: s := "note" | 6: s := "web.routes" END
+RETURN s
+END Key;
+
+PROCEDURE Variable(i: INTEGER): STRING;
+VAR s: STRING;
+BEGIN CASE i OF 0: s := "PORT" | 1: s := "TIMEOUT" | 2: s := "VERIFY" | 3: s := "HOST" | 5: s := "NOTE" | 4, 6: s := "" END
+RETURN s
+END Variable;
+
+PROCEDURE Initial(i: INTEGER): STRING;
+VAR s: STRING;
+BEGIN CASE i OF 0: s := "8080" | 1: s := "0.5" | 2: s := "false" | 3: s := "localhost" | 4: s := "info" | 5: s := "" | 6: s := "nothing of 0" END
+RETURN s
+END Initial;
+
+PROCEDURE Find(key: STRING): INTEGER;
+VAR i, found: INTEGER;
+BEGIN found := -1; FOR i := 0 TO Settings - 1 DO IF Key(i) = key THEN found := i END END
+RETURN found
+END Find;
+
+(* What stands for setting i in a file, or in a variable or an override, and what it
+   means. Mostly a good value, now and then a wrong or an empty one. *)
+PROCEDURE Draw(VAR m: Maker; i: INTEGER; file: BOOLEAN; VAR literal, means: STRING);
+VAR sort: INTEGER; list: STRING;
+BEGIN
+  sort := Below(m, 32); IF sort < 30 THEN sort := 0 ELSE DEC(sort, 29) END;
+  IF sort = 2 THEN
+    IF file THEN literal := "''" ELSE literal := "" END;
+    IF i = 5 THEN means := "" ELSIF (i = 6) OR file & (i <= 2) THEN means := "!WrongType" ELSE means := "!Empty" END
+  ELSE
+    CASE i + 10 * sort + 20 * ORD(file) OF
+      0: list := WordInt | 1: list := WordReal | 2: list := WordBool | 3, 5: list := WordText | 4: list := WordChoice | 6: list := WordSection
+    | 10: list := NoInt | 11: list := NoReal | 12: list := NoBool | 13, 15: list := NoText | 14: list := NoChoice | 16: list := NoSection
+    | 20: list := FileInt | 21: list := FileReal | 22: list := FileBool | 23, 25: list := FileText | 24: list := FileChoice | 26: list := FileSection
+    | 30: list := BadInt | 31: list := BadReal | 32: list := BadBool | 33, 35: list := BadText | 34: list := BadChoice | 36: list := BadSection
+    END;
+    ASSERT(Text.Cut(Pick(m, list), Arrow, literal, means))
+  END
+END Draw;
+
+(* ---- A file ---- *)
+
+(* One name of a key: bare, in either quotes, or with an escape. *)
+PROCEDURE Segment(VAR m: Maker; name: STRING): STRING;
+VAR s: STRING;
+BEGIN
+  CASE Below(m, 8) OF
+    0: s := "\"" + name + "\"" | 1: s := "'" + name + "'"
+  | 2: ASSERT(Text.Substr(name, 1, LEN(name) - 1, s)); s := "\"\\u00" + Text.FromIntBase(ORD(name[0]), 16) + s + "\""
+  | 3, 4, 5, 6, 7: s := name
+  END
+RETURN s
+END Segment;
+
+PROCEDURE Dotted(VAR m: Maker; path: STRING): STRING;
+VAR s, dot, name, rest: STRING;
+BEGIN
+  dot := Pick(m, ".¦.¦ . ");
+  WHILE Text.Cut(path, ".", name, rest) DO s := s + Segment(m, name) + dot; path := rest END
+RETURN s + Segment(m, path)
+END Dotted;
+
+(* A table that a longer key implies has the place where it is first named. *)
+PROCEDURE Put(VAR f: File; path: STRING; line: INTEGER);
+VAR i, k: INTEGER; part: STRING; known: BOOLEAN;
+BEGIN
+  FOR i := 1 TO LEN(path) DO
+    IF (i = LEN(path)) OR (path[i] = ".") THEN
+      ASSERT(Text.Substr(path, 0, i, part)); known := FALSE; FOR k := 0 TO f.placeCount - 1 DO known := known OR (f.places[k].path = part) END;
+      IF ~known THEN f.places[f.placeCount].path := part; f.places[f.placeCount].line := line; f.places[f.placeCount].order := f.placeCount; INC(f.placeCount) END
+    END
+  END
+END Put;
+
+PROCEDURE Append(VAR f: File; text: STRING);
+VAR i: INTEGER;
+BEGIN
+  IF f.lines > 0 THEN f.text := f.text + "\n" END; f.text := f.text + text; INC(f.lines); FOR i := 0 TO LEN(text) - 1 DO INC(f.lines, ORD(text[i] = "\n")) END
+END Append;
+
+PROCEDURE Noise(VAR m: Maker; VAR f: File);
+BEGIN IF Chance(m, 15) THEN Append(f, Pick(m, "¦# comment = 1¦\t")) END
+END Noise;
+
+(* repeat is the key that is written twice, or "". *)
+PROCEDURE Statement(VAR m: Maker; VAR f: File; text, repeat: STRING);
+BEGIN Append(f, text); IF repeat # "" THEN f.repeated := repeat; f.again := f.lines + 1; Append(f, text) END
+END Statement;
+
+PROCEDURE Assign(VAR m: Maker; VAR f: File; base: STRING; item: Item; victim: STRING);
+VAR rest, repeat: STRING;
+BEGIN
+  rest := item.path; IF base # "" THEN ASSERT(Text.Substr(rest, LEN(base) + 1, LEN(rest) - LEN(base) - 1, rest)) END;
+  IF item.path = victim THEN repeat := victim END;
+  Noise(m, f); Put(f, item.path, f.lines + 1);
+  rest := Pick(m, "¦  ") + Dotted(m, rest); rest := rest + Pick(m, " = ¦=") + item.literal; Statement(m, f, rest + Pick(m, "¦  # note"), repeat)
+END Assign;
+
+PROCEDURE First(path: STRING): STRING;
+VAR name, rest: STRING;
+BEGIN IF ~Text.Cut(path, ".", name, rest) THEN name := path END
+RETURN name
+END First;
+
+(* Below one name: "a", "a.b" and "a.b.c" are 1, 2 and 3 deep. *)
+PROCEDURE Depth(path: STRING): INTEGER;
+VAR n, i: INTEGER;
+BEGIN n := 1; FOR i := 0 TO LEN(path) - 1 DO INC(n, ORD(path[i] = ".")) END
+RETURN n
+END Depth;
+
+PROCEDURE Shuffle(VAR m: Maker; VAR parts: ARRAY OF Part; count: INTEGER);
+VAR i, k: INTEGER; part: Part;
+BEGIN FOR i := count - 1 TO 1 BY -1 DO k := Below(m, i + 1); part := parts[i]; parts[i] := parts[k]; parts[k] := part END
+END Shuffle;
+
+PROCEDURE Render(VAR m: Maker; items: ARRAY OF Item; count: INTEGER; repeat: BOOLEAN; VAR f: File);
+CONST Plain = 0; Inline = 1; Table = 2; Tables = 3;
+VAR top, sections: ARRAY Most OF Part; members, deep, flat: Part; topCount, sectionCount, i, k, style: INTEGER; victim, name, s, again, header: STRING; done: ARRAY Most OF BOOLEAN; lines: BOOLEAN;
+
+  PROCEDURE Add(VAR part: Part; item: Item);
+  BEGIN part.items[part.count] := item; INC(part.count)
+  END Add;
+
+  PROCEDURE Rest(path: STRING): STRING;
+  VAR name, rest: STRING;
+  BEGIN ASSERT(Text.Cut(path, ".", name, rest))
+  RETURN rest
+  END Rest;
+
+  PROCEDURE Section(kind: INTEGER; name: STRING; VAR part: Part);
+  BEGIN part.kind := kind; part.name := name; sections[sectionCount] := part; INC(sectionCount)
+  END Section;
+
+  PROCEDURE Top(kind: INTEGER; name: STRING; VAR part: Part);
+  BEGIN part.kind := kind; part.name := name; top[topCount] := part; INC(topCount)
+  END Top;
+
+BEGIN
+  f.text := ""; f.lines := 0; f.placeCount := 0; f.repeated := ""; f.again := 0; topCount := 0; sectionCount := 0; victim := "";
+  IF repeat & (count > 0) THEN victim := items[Below(m, count)].path END;
+  FOR i := 0 TO count - 1 DO done[i] := FALSE END;
+  FOR i := 0 TO count - 1 DO
+    IF ~done[i] THEN
+      members.count := 0; name := First(items[i].path); lines := FALSE;
+      IF (items[i].path = "web.routes") & (items[i].literal = "[1, 2]") & ~repeat THEN Section(Tables, items[i].path, members)      (* As many of them, as an array of tables. *)
+      ELSIF Depth(items[i].path) = 1 THEN Add(members, items[i]); Top(Plain, "", members)
+      ELSE
+        FOR k := i TO count - 1 DO
+          IF (First(items[k].path) = name) & (Depth(items[k].path) > 1) THEN Add(members, items[k]); done[k] := TRUE; lines := lines OR Text.Contains(items[k].literal, "\n") END
+        END;
+        style := Below(m, 100);
+        IF style < 30 THEN FOR k := 0 TO members.count - 1 DO flat.count := 0; Add(flat, members.items[k]); Top(Plain, "", flat) END
+        ELSIF (style < 45) & ~lines THEN Top(Inline, name, members)
+        ELSE
+          deep.count := 0; flat.count := 0; FOR k := 0 TO members.count - 1 DO IF Depth(members.items[k].path) > 2 THEN Add(deep, members.items[k]) ELSE Add(flat, members.items[k]) END END;
+          IF (deep.count > 0) & Chance(m, 60) THEN Section(Table, name + ".tls", deep); IF (flat.count > 0) OR Chance(m, 30) THEN Section(Table, name, flat) END
+          ELSE Section(Table, name, members) END
+        END
+      END
+    END
+  END;
+  Shuffle(m, top, topCount); Shuffle(m, sections, sectionCount);
+  FOR i := 0 TO topCount - 1 DO
+    IF top[i].kind = Plain THEN Assign(m, f, "", top[i].items[0], victim)
+    ELSE
+      s := ""; again := "";
+      FOR k := 0 TO top[i].count - 1 DO
+        IF k > 0 THEN s := s + ", " END; s := s + Dotted(m, Rest(top[i].items[k].path)) + " = " + top[i].items[k].literal; IF top[i].items[k].path = victim THEN again := top[i].name END
+      END;
+      Noise(m, f); FOR k := 0 TO top[i].count - 1 DO Put(f, top[i].items[k].path, f.lines + 1) END;
+      Statement(m, f, Segment(m, top[i].name) + " = { " + s + " }", again)
+    END
+  END;
+  FOR i := 0 TO sectionCount - 1 DO
+    Noise(m, f); Put(f, sections[i].name, f.lines + 1); header := Dotted(m, sections[i].name);
+    IF sections[i].kind = Tables THEN Append(f, "[[" + header + "]]"); Noise(m, f); Append(f, "path = '/'"); Noise(m, f); Append(f, "[[" + Dotted(m, sections[i].name) + "]]")
+    ELSE Append(f, "[" + header + "]"); FOR k := 0 TO sections[i].count - 1 DO Assign(m, f, sections[i].name, sections[i].items[k], victim) END END
+  END;
+  Noise(m, f); IF Chance(m, 50) THEN f.text := f.text + "\n" END
+END Render;
+
+(* ---- The model ---- *)
+
+(* The next load. want is every value with its layer, name, line and index, or the
+   status, key, layer, line and index of the first error. *)
+PROCEDURE Next*(VAR m: Maker; VAR load: Load);
+VAR items: ARRAY Most OF Item; count, i, k, at, line, order, index, place: INTEGER; f: File; state: ARRAY Settings OF STRING; named: ARRAY 30 OF STRING; namedCount: INTEGER;
+    literal, means, rest, key, extra: STRING; hasLog, hasNote, hasFile: BOOLEAN; chosen: ARRAY Settings OF INTEGER;
+
+  PROCEDURE Fail(what: STRING; key: STRING; layer, line, index: INTEGER);
+  BEGIN
+    IF load.good THEN
+      load.good := FALSE; ASSERT(Text.Substr(what, 1, LEN(what) - 1, what));
+      load.want := what + " " + key + " " + Text.FromInt(layer) + " " + Text.FromInt(line) + " " + Text.FromInt(index)
+    END
+  END Fail;
+
+  (* So many percent of the settings, in any order. *)
+  PROCEDURE Choose(percent: INTEGER);
+  VAR i, k, t: INTEGER;
+  BEGIN
+    count := 0; FOR i := 0 TO Settings - 1 DO IF Chance(m, percent) THEN chosen[count] := i; INC(count) END END;
+    FOR i := count - 1 TO 1 BY -1 DO k := Below(m, i + 1); t := chosen[i]; chosen[i] := chosen[k]; chosen[k] := t END
+  END Choose;
+
+  PROCEDURE Add(path, literal, means, blame: STRING);
+  BEGIN items[count].path := path; items[count].literal := literal; items[count].means := means; items[count].blame := blame; INC(count)
+  END Add;
+
+  (* A name that was there before is refused, the first one is set. *)
+  PROCEDURE Give(setting: INTEGER; key, means: STRING; layer: INTEGER; name: STRING; index: INTEGER);
+  VAR i: INTEGER;
+  BEGIN
+    FOR i := 0 TO namedCount - 1 DO IF named[i] = key THEN Fail("!Duplicate", key, layer, 0, index) END END;
+    named[namedCount] := key; INC(namedCount);
+    IF Text.StartsWith(means, "!") THEN Fail(means, key, layer, 0, index)
+    ELSE state[setting] := means + "/" + Text.FromInt(layer) + "/" + name + "/0/" + Text.FromInt(index) END
+  END Give;
+
+BEGIN
+  load.good := TRUE; load.variables := ""; load.overrides := ""; load.want := ""; FOR i := 0 TO Settings - 1 DO state[i] := Initial(i) + "/0//0/-1" END;
+  (* The file. *)
+  Choose(50); hasLog := FALSE; hasNote := FALSE;
+  FOR i := 0 TO count - 1 DO
+    k := chosen[i]; hasLog := hasLog OR (k = 4); hasNote := hasNote OR (k = 5); Draw(m, k, TRUE, items[i].literal, items[i].means); items[i].path := Key(k); items[i].blame := Key(k)
+  END;
+  IF Chance(m, 6) THEN
+    ASSERT(Text.Cut(Pick(m, Strangers), Arrow, key, rest) & Text.Cut(rest, Arrow, literal, extra)); hasLog := hasLog OR (key = "log.level2"); Add(key, literal, "!UnknownKey", extra)
+  END;
+  IF ~hasLog & Chance(m, 4) THEN Add("log", Pick(m, "'info'¦1¦[[1]]"), "!WrongType", "log") END;
+  IF ~hasNote & Chance(m, 4) THEN Add("note.x", "1", "!WrongType", "note") END;
+  Render(m, items, count, Chance(m, 5), f); hasFile := Chance(m, 85); load.file := "-";
+  IF hasFile THEN
+    load.file := f.text; IF f.repeated # "" THEN Fail("!Duplicate", f.repeated, 1, f.again, -1) END;
+    (* The first error in the file counts. *)
+    at := -1; line := 0; order := 0;
+    FOR i := 0 TO count - 1 DO
+      place := -1; FOR k := 0 TO f.placeCount - 1 DO IF f.places[k].path = items[i].blame THEN place := k END END;
+      IF ~Text.StartsWith(items[i].means, "!") THEN state[Find(items[i].path)] := items[i].means + "/1/app.toml/" + Text.FromInt(f.places[place].line) + "/-1"
+      ELSIF (at < 0) OR (f.places[place].line < line) OR (f.places[place].line = line) & (f.places[place].order < order) THEN at := i; line := f.places[place].line; order := f.places[place].order END
+    END;
+    IF at >= 0 THEN Fail(items[at].means, items[at].blame, 1, line, -1) END
+  END;
+  (* The variables. PATH is nobody's. *)
+  IF Chance(m, 30) THEN load.variables := "PATH=/bin;" END;
+  Choose(40); namedCount := 0; extra := ""; at := -1;
+  FOR i := 0 TO count - 1 DO
+    k := chosen[i];
+    IF Variable(k) # "" THEN
+      Draw(m, k, FALSE, literal, means); load.variables := load.variables + Variable(k) + "=" + literal + ";"; Give(k, Key(k), means, 2, Variable(k), -1);
+      IF (at < 0) OR Chance(m, 50) THEN at := k; extra := Variable(k) + "=" + literal + ";"; rest := means END
+    END
+  END;
+  IF (at >= 0) & Chance(m, 7) THEN load.variables := load.variables + extra; Give(at, Key(at), rest, 2, Variable(at), -1) END;
+  (* The overrides. *)
+  Choose(40); namedCount := 0; index := 0; at := -1;
+  FOR i := 0 TO count - 1 DO
+    k := chosen[i];
+    IF (k # 6) OR Chance(m, 10) THEN
+      Draw(m, k, FALSE, literal, means); load.overrides := load.overrides + Key(k) + "=" + literal + ";"; Give(k, Key(k), means, 3, "", index); INC(index);
+      IF (at < 0) OR Chance(m, 50) THEN at := k; extra := Key(k) + "=" + literal + ";"; rest := means END
+    END
+  END;
+  IF Chance(m, 5) THEN load.overrides := load.overrides + "PORT=80;"; Fail("!UnknownKey", "PORT", 3, 0, index); INC(index) END;
+  IF (at >= 0) & Chance(m, 5) THEN load.overrides := load.overrides + extra; Give(at, Key(at), rest, 3, "", index) END;
+  IF load.good THEN FOR i := 0 TO Settings - 1 DO load.want := load.want + state[i] + ";" END END
+END Next;
+END Loads.

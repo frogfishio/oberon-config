@@ -1,0 +1,50 @@
+(* A list of routes in the file, which the program checks itself. *)
+MODULE Main;
+IMPORT Config, TOML, Console := IO.Console, Text;
+
+CONST File = """
+  [server]
+  port = 9000
+
+  [[routes]]
+  path = "/"
+  workers = 4
+
+  [[routes]]
+  path = "admin"
+  """;
+
+(* Every route needs a path from the root. workers is optional. *)
+PROCEDURE CheckRoutes(s: Config.Settings; VAR err: Config.Error): INTEGER;
+VAR routes, route, item: TOML.Value; path: STRING; workers, got, i, status: INTEGER;
+BEGIN
+  Config.GetSection(s, "routes", routes); status := Config.Ok; i := 0;
+  WHILE (status = Config.Ok) & TOML.Next(routes, i, route) DO
+    workers := 1; got := TOML.GetInt(route, "workers", workers);
+    IF TOML.Get(route, "path", item) # TOML.Ok THEN status := Config.Reject(s, route, "needs a path", err)
+    ELSIF TOML.GetText(item, "", path) # TOML.Ok THEN status := Config.Reject(s, item, "must be text in quotes", err)
+    ELSIF ~Text.StartsWith(path, "/") THEN status := Config.Reject(s, item, "must start with /", err)
+    ELSIF got = TOML.WrongType THEN status := Config.Reject(s, route, "needs a whole number of workers", err) END
+  END
+RETURN status
+END CheckRoutes;
+
+PROCEDURE main(): INTEGER;
+VAR schema: Config.Schema; in: Config.Inputs; settings, next: Config.Settings; err: Config.Error; status: INTEGER;
+BEGIN
+  Config.Integer(schema, "server.port", 8080, 1, 65535);
+  Config.Section(schema, "routes");
+  Config.SetFile(in, "service.toml", File);      (* or Config.System.Load *)
+
+  (* Load into next, and take it over only when the routes are right too. *)
+  status := Config.Load(schema, in, next, err);
+  IF status = Config.Ok THEN status := CheckRoutes(next, err) END;
+  IF status = Config.Ok THEN settings := next
+  ELSE ASSERT(Console.PrintLine(Config.Explain(err)) = 0) END;
+
+  ASSERT(status = Config.Rejected);
+  ASSERT(Config.Explain(err) = "routes[1].path from service.toml, line 9: must start with /");
+  ASSERT(Config.Count(settings) = 0)
+RETURN 0
+END main;
+END Main.

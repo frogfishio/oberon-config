@@ -1,0 +1,463 @@
+(* The contract: declarations, layers, messages, limits, and outputs left alone. *)
+MODULE Main;
+IMPORT Config, TOML, Math, Strings := Text;
+
+CONST Name = "service.toml";
+
+VAR s: Config.Settings; err: Config.Error;
+
+PROCEDURE Repeat(s: STRING; count: INTEGER): STRING;
+VAR text: STRING;
+BEGIN ASSERT(Strings.Repeat(s, count, text))
+RETURN text
+END Repeat;
+
+PROCEDURE Declare(VAR c: Config.Schema);
+BEGIN
+  Config.Integer(c, "server.port", 8080, 1, 65535); Config.Environment(c, "server.port", "SERVICE_PORT");
+  Config.Text(c, "server.host", "localhost", 1, 10); Config.Environment(c, "server.host", "SERVICE_HOST");
+  Config.Real(c, "ratio", 0.5, 0.0, 1.5); Config.Environment(c, "ratio", "RATIO");
+  Config.Boolean(c, "verbose", FALSE); Config.Environment(c, "verbose", "VERBOSE");
+  Config.Choice(c, "log.level", "info", "debug|info|very loud"); Config.Environment(c, "log.level", "LOG_LEVEL");
+  Config.Text(c, "note", "", 0, 5000); Config.Environment(c, "note", "NOTE")
+END Declare;
+
+PROCEDURE Fresh(VAR c: Config.Schema);
+VAR blank: Config.Schema;
+BEGIN c := blank
+END Fresh;
+
+PROCEDURE Load(c: Config.Schema; in: Config.Inputs): INTEGER;
+RETURN Config.Load(c, in, s, err)
+END Load;
+
+(* Is status the reported one, and message the whole sentence? *)
+PROCEDURE Says(status, want: INTEGER; message: STRING): BOOLEAN;
+RETURN (status = want) & (err.code = want) & (Config.Explain(err) = message)
+END Says;
+
+PROCEDURE Defaults;
+VAR c, none: Config.Schema; in: Config.Inputs; source: Config.Source; i: INTEGER;
+BEGIN
+  ASSERT((Load(none, in) = Config.Ok) & (Config.Count(s) = 0) & (Config.Explain(err) = "no error"));
+  Declare(c); ASSERT(Config.Check(c, err) = Config.Ok);
+  ASSERT((Load(c, in) = Config.Ok) & (err.code = Config.Ok));
+  ASSERT(Config.GetInt(s, "server.port") = 8080); ASSERT(Config.GetText(s, "server.host") = "localhost");
+  ASSERT(Config.GetReal(s, "ratio") = 0.5); ASSERT(~Config.GetBool(s, "verbose"));
+  ASSERT(Config.GetText(s, "log.level") = "info"); ASSERT(Config.GetText(s, "note") = "");
+  ASSERT((Config.Count(s) = 6) & (Config.KeyAt(s, 0) = "server.port") & (Config.KeyAt(s, 5) = "note"));
+  ASSERT(Config.Has(s, "note") & ~Config.Has(s, "Note") & ~Config.Has(s, "server") & ~Config.Has(s, ""));
+  ASSERT((Config.Show(s, "ratio") = "0.5") & (Config.Show(s, "verbose") = "false") & (Config.Show(s, "server.port") = "8080"));
+  FOR i := 0 TO 5 DO ASSERT(Config.Origin(s, Config.KeyAt(s, i)) = "the default") END;
+  Config.GetSource(s, "note", source);
+  ASSERT((source.layer = Config.FromDefault) & (source.name = "") & (source.line = 0) & (source.index = -1));
+  FOR i := -1 TO Config.Rejected + 1 DO ASSERT(LEN(Config.Describe(i)) > 0) END;
+  ASSERT((Config.Describe(-1) = "unknown status") & (Config.Describe(Config.Rejected + 1) = "unknown status"))
+END Defaults;
+
+(* Ports 8080, 9000, 9001 and 9002. Take each winner away in turn. *)
+PROCEDURE Layers;
+VAR c: Config.Schema; in: Config.Inputs; source: Config.Source; mask, want: INTEGER; origin: STRING;
+BEGIN
+  Declare(c);
+  FOR mask := 0 TO 7 DO
+    Config.Reset(in); want := 8080; origin := "the default";
+    IF ODD(mask) THEN
+      Config.SetFile(in, Name, "# settings\r\n[server]\r\nport = 9000\r\n"); want := 9000; origin := "service.toml, line 3"
+    END;
+    (* The order of the calls does not matter. *)
+    IF mask DIV 4 = 1 THEN
+      Config.AddOverride(in, "note", "x"); Config.AddOverride(in, "server.port", "9002")
+    END;
+    IF ODD(mask DIV 2) THEN
+      Config.AddVariable(in, "SERVICE_PORT", "9001"); want := 9001; origin := "environment variable SERVICE_PORT"
+    END;
+    IF mask DIV 4 = 1 THEN want := 9002; origin := "the command line" END;
+    ASSERT(Load(c, in) = Config.Ok);
+    ASSERT(Config.GetInt(s, "server.port") = want); ASSERT(Config.Origin(s, "server.port") = origin);
+    Config.GetSource(s, "server.port", source);
+    ASSERT((source.layer = Config.FromCommandLine) = (source.index = 1));
+    ASSERT((source.layer = Config.FromFile) = (source.line = 3))
+  END;
+  (* A second file replaces the first. Names of other programs' variables do not matter. *)
+  Config.Reset(in); Config.SetFile(in, "a", "oops"); Config.SetFile(in, "b", "verbose = true");
+  Config.AddVariable(in, "PATH", "/bin"); Config.AddVariable(in, "PATH", "/bin"); Config.AddVariable(in, "", "x");
+  ASSERT((Load(c, in) = Config.Ok) & Config.GetBool(s, "verbose") & (Config.Origin(s, "verbose") = "b, line 1"))
+END Layers;
+
+PROCEDURE File(text: STRING): INTEGER;
+VAR c: Config.Schema; in: Config.Inputs;
+BEGIN Declare(c); Config.SetFile(in, Name, text)
+RETURN Load(c, in)
+END File;
+
+PROCEDURE Files;
+VAR c: Config.Schema; in: Config.Inputs; source: Config.Source; data: ARRAY 9 OF BYTE; b: INTEGER;
+BEGIN
+  ASSERT(File("") = Config.Ok); ASSERT(File("\n\n  # only = words\n\t") = Config.Ok);
+  (* Every way to write a key: tables, dots, quotes and inline tables. *)
+  ASSERT(File("ratio = 1\nverbose = true\nnote = '''\na = # b\n'''\n[log]\n\"l\\u0065vel\" = \"very \\u006coud\"\n[ server ]\n'port' = 80") = Config.Ok);
+  ASSERT(Config.GetText(s, "note") = "a = # b\n"); ASSERT(Config.GetText(s, "log.level") = "very loud");
+  ASSERT((Config.GetReal(s, "ratio") = 1.0) & Config.GetBool(s, "verbose") & (Config.GetInt(s, "server.port") = 80));
+  ASSERT((Config.Origin(s, "note") = "service.toml, line 3") & (Config.Origin(s, "server.port") = "service.toml, line 9"));
+  Config.GetSource(s, "server.port", source); ASSERT((source.line = 9) & (source.column = 1) & (source.name = Name));
+  ASSERT(File("server.port = 80\n\"server\" . 'host' = 'h'\nlog = {level = 'debug'}\nratio = 0.25") = Config.Ok);
+  ASSERT((Config.GetInt(s, "server.port") = 80) & (Config.GetText(s, "server.host") = "h") & (Config.GetReal(s, "ratio") = 0.25));
+  ASSERT((Config.GetText(s, "log.level") = "debug") & (Config.Origin(s, "log.level") = "service.toml, line 3"));
+  ASSERT(File("[server]\n[log]") = Config.Ok);
+
+  ASSERT(Says(File("note = 'a'\n[server]\nprot = 80\n"), Config.UnknownKey,
+              "server.prot from service.toml, line 3: there is no such setting"));
+  ASSERT((err.key = "server.prot") & (err.source.line = 3) & (err.source.column = 1) & (err.source.layer = Config.FromFile));
+  ASSERT(Says(File("\n[serber]\nport = 80"), Config.UnknownKey, "serber from service.toml, line 2: there is no such setting"));
+  ASSERT(File("[serv]") = Config.UnknownKey);
+  ASSERT(File("[server.port2]") = Config.UnknownKey); ASSERT(File("[[serber]]") = Config.UnknownKey);
+  (* One key with a dot in it is not a key in a table. *)
+  ASSERT(Says(File("\"server.port\" = 80"), Config.UnknownKey, "\"server.port\" from service.toml, line 1: there is no such setting"));
+  (* Tables may come in any order. The error is still the first in the file. *)
+  ASSERT(Says(File("[server]\nport = 80\n[log]\nlevel = 'loud'\n[server.x]\n"), Config.InvalidChoice,
+              "log.level from service.toml, line 4: must be one of debug, info, very loud, not \"loud\""));
+  ASSERT((File("[server.x]\n[log]\nlevel = 'loud'\n[server]\nport = 0") = Config.UnknownKey) & (err.source.line = 1));
+  ASSERT((File("server.x.y = 1\nlog.level = 'loud'\nserver.port = 0") = Config.UnknownKey) & (err.key = "server.x"));
+  ASSERT((File("log.level = 'info'\nserver = {host = '', port = 0}") = Config.Empty) & (err.source.column = 11));
+  ASSERT((File("server.host = 'h'\nlog.level = 'loud'\nserver.port = 0") = Config.InvalidChoice) & (err.source.line = 2));
+
+  (* What @oberon/toml refuses, in its own words. *)
+  ASSERT(Says(File("[server]\nport = 1\nport = 2"), Config.Duplicate,
+              "service.toml, line 3, column 1: the key server.port is already defined on line 2"));
+  ASSERT((err.key = "server.port") & (err.source.line = 3) & (err.source.column = 1));
+  ASSERT(Says(File("note = 'a'\nnote ! 3"), Config.Syntax, "service.toml, line 2, column 6: expected = after the key"));
+  ASSERT((File("server.port = 9223372036854775808") = Config.InvalidRange) & (err.source.line = 1));
+
+  (* A type is never guessed from a file. *)
+  ASSERT(Says(File("server.port = \"80\""), Config.WrongType,
+              "server.port from service.toml, line 1: must be a whole number, not a string"));
+  ASSERT(Says(File("server.port = 80.0"), Config.WrongType,
+              "server.port from service.toml, line 1: must be a whole number, not a float"));
+  ASSERT(Says(File("ratio = '1'"), Config.WrongType, "ratio from service.toml, line 1: must be a number, not a string"));
+  ASSERT(Says(File("verbose = 1"), Config.WrongType,
+              "verbose from service.toml, line 1: must be true or false, without quotes, not an integer"));
+  ASSERT(Says(File("note = 2026-12-26"), Config.WrongType, "note from service.toml, line 1: must be text in quotes, not a date"));
+  ASSERT(Says(File("[note]"), Config.WrongType, "note from service.toml, line 1: must be text in quotes, not a table"));
+  ASSERT(Says(File("log.level = ['info']"), Config.WrongType,
+              "log.level from service.toml, line 1: must be text in quotes, not an array"));
+  ASSERT(Says(File("server = 80"), Config.WrongType, "server from service.toml, line 1: must be a table, not an integer"));
+  ASSERT(Says(File("[[server]]"), Config.WrongType, "server from service.toml, line 1: must be a table, not an array"));
+  ASSERT(Says(File("server.port = 0"), Config.InvalidRange,
+              "server.port from service.toml, line 1: must be from 1 to 65535, not \"0\""));
+  ASSERT(Says(File("ratio = 2"), Config.InvalidRange, "ratio from service.toml, line 1: must be from 0.0 to 1.5, not \"2.0\""));
+  ASSERT(Says(File("ratio = inf"), Config.InvalidRange, "ratio from service.toml, line 1: must be from 0.0 to 1.5"));
+  ASSERT(File("ratio = nan") = Config.InvalidRange); ASSERT(File("ratio = 9223372036854775807") = Config.InvalidRange);
+  ASSERT(Says(File("server.host = ''"), Config.Empty, "server.host from service.toml, line 1: must not be empty"));
+
+  FOR b := 0 TO LEN(data) - 1 DO data[b] := ORD("x") END; data[4] := 10; data[7] := 255; data[0] := ORD("#");
+  Declare(c); Config.SetFileBytes(in, Name, BYTES(data));
+  ASSERT(Says(Load(c, in), Config.InvalidText, "service.toml, line 2, column 3: this is not UTF-8"));
+  Config.SetFile(in, "", "x"); ASSERT((Load(c, in) = Config.Syntax) & Strings.StartsWith(Config.Explain(err), "the file, line 1, column 2: "))
+END Files;
+
+PROCEDURE Variable(name, value: STRING): INTEGER;
+VAR c: Config.Schema; in: Config.Inputs;
+BEGIN Declare(c); Config.AddVariable(in, name, value)
+RETURN Load(c, in)
+END Variable;
+
+PROCEDURE Flag(value: STRING; want: BOOLEAN);
+BEGIN
+  ASSERT(Variable("VERBOSE", value) = Config.Ok); ASSERT(Config.GetBool(s, "verbose") = want);
+  ASSERT(Config.Origin(s, "verbose") = "environment variable VERBOSE")
+END Flag;
+
+(* How each type is written in a variable, and on both sides of its limits. *)
+PROCEDURE Values;
+BEGIN
+  ASSERT(Says(Variable("SERVICE_PORT", ""), Config.Empty, "server.port from environment variable SERVICE_PORT: must not be empty"));
+  ASSERT(Says(Variable("SERVICE_PORT", "0"), Config.InvalidRange,
+              "server.port from environment variable SERVICE_PORT: must be from 1 to 65535, not \"0\""));
+  ASSERT((err.key = "server.port") & (err.source.layer = Config.FromEnvironment) & (err.source.name = "SERVICE_PORT"));
+  ASSERT(Variable("SERVICE_PORT", "65536") = Config.InvalidRange);
+  ASSERT(Variable("SERVICE_PORT", "99999999999999999999") = Config.InvalidRange);
+  ASSERT((Variable("SERVICE_PORT", "1") = Config.Ok) & (Config.GetInt(s, "server.port") = 1));
+  ASSERT((Variable("SERVICE_PORT", "+65535") = Config.Ok) & (Config.GetInt(s, "server.port") = 65535));
+  ASSERT(Says(Variable("SERVICE_PORT", "80 "), Config.WrongType,
+              "server.port from environment variable SERVICE_PORT: must be a whole number, not \"80 \""));
+  ASSERT(Variable("SERVICE_PORT", "8e1") = Config.WrongType); ASSERT(Variable("SERVICE_PORT", "80.0") = Config.WrongType);
+
+  ASSERT((Variable("RATIO", "1.5") = Config.Ok) & (Config.GetReal(s, "ratio") = 1.5));
+  ASSERT((Variable("RATIO", "25e-2") = Config.Ok) & (Config.GetReal(s, "ratio") = 0.25) & (Config.Show(s, "ratio") = "0.25"));
+  ASSERT((Variable("RATIO", "0") = Config.Ok) & (Config.GetReal(s, "ratio") = 0.0));
+  ASSERT(Variable("RATIO", "1.5000000000000002") = Config.InvalidRange); ASSERT(Variable("RATIO", "-0.1") = Config.InvalidRange);
+  ASSERT(Variable("RATIO", "1e999") = Config.InvalidRange);
+  ASSERT(Says(Variable("RATIO", "nan"), Config.WrongType, "ratio from environment variable RATIO: must be a number, not \"nan\""));
+  ASSERT(Variable("RATIO", "") = Config.Empty);
+
+  Flag("true", TRUE); Flag("TRUE", TRUE); Flag("1", TRUE); Flag("false", FALSE); Flag("False", FALSE); Flag("0", FALSE);
+  ASSERT(Says(Variable("VERBOSE", "yes"), Config.WrongType,
+              "verbose from environment variable VERBOSE: must be true, false, 1 or 0, not \"yes\""));
+  ASSERT(Variable("VERBOSE", "") = Config.Empty); ASSERT(Variable("VERBOSE", "true ") = Config.WrongType);
+
+  ASSERT((Variable("LOG_LEVEL", "very loud") = Config.Ok) & (Config.GetText(s, "log.level") = "very loud"));
+  ASSERT(Says(Variable("LOG_LEVEL", "loud"), Config.InvalidChoice,
+              "log.level from environment variable LOG_LEVEL: must be one of debug, info, very loud, not \"loud\""));
+  ASSERT(Variable("LOG_LEVEL", "INFO") = Config.InvalidChoice); ASSERT(Variable("LOG_LEVEL", "debug|info") = Config.InvalidChoice);
+  ASSERT(Variable("LOG_LEVEL", "") = Config.Empty);
+
+  ASSERT(Variable("SERVICE_HOST", "") = Config.Empty);
+  ASSERT((Variable("SERVICE_HOST", "\u{e9}234567890") = Config.Ok) & (LEN(Config.GetText(s, "server.host")) = 10));
+  ASSERT(Says(Variable("SERVICE_HOST", "12345678901"), Config.InvalidRange,
+              "server.host from environment variable SERVICE_HOST: must be from 1 to 10 characters long, not 11"));
+  (* Empty is a value where empty is allowed. *)
+  ASSERT((Variable("NOTE", "") = Config.Ok) & (Config.Origin(s, "note") = "environment variable NOTE"));
+
+  (* What an error repeats is short and stays on one line. *)
+  ASSERT(Says(Variable("SERVICE_PORT", "a\n\u{1b}[31m\u{85}\u{2028}b"), Config.WrongType,
+              "server.port from environment variable SERVICE_PORT: must be a whole number, not \"a??[31m??b\""));
+  ASSERT(Says(Variable("SERVICE_PORT", Repeat("x", 40)), Config.WrongType,
+              "server.port from environment variable SERVICE_PORT: must be a whole number, not \"" + Repeat("x", 40) + "\""));
+  ASSERT(Says(Variable("SERVICE_PORT", Repeat("x", 41)), Config.WrongType,
+              "server.port from environment variable SERVICE_PORT: must be a whole number, not \"" + Repeat("x", 40) + "...\""));
+  ASSERT((Variable("NOTE", "a\u{202e}b\u{200f}\u{61c}\u{2066}\u{200d}") = Config.Ok) & (Config.Show(s, "note") = "a?b???\u{200d}"));
+  ASSERT((Variable("NOTE", "a\nb") = Config.Ok) & (Config.Show(s, "note") = "a?b") & (Config.GetText(s, "note") = "a\nb"))
+END Values;
+
+PROCEDURE Overrides;
+VAR c: Config.Schema; in: Config.Inputs;
+BEGIN
+  Declare(c); Config.AddOverride(in, "note", "x"); Config.AddOverride(in, "server.prot", "topsecret");
+  ASSERT(Says(Load(c, in), Config.UnknownKey, "server.prot from the command line: there is no such setting"));
+  ASSERT((err.source.index = 1) & (err.source.layer = Config.FromCommandLine));
+  Config.Reset(in); Config.AddOverride(in, "note", "x"); Config.AddOverride(in, "note", "x");
+  ASSERT(Says(Load(c, in), Config.Duplicate, "note from the command line: it is given twice"));
+  Config.Reset(in); Config.AddVariable(in, "NOTE", ""); Config.AddVariable(in, "NOTE", "x");
+  ASSERT(Says(Load(c, in), Config.Duplicate, "note from environment variable NOTE: it is given twice"));
+  (* A wrong value counts even when a higher layer replaces it. *)
+  Config.Reset(in); Config.AddOverride(in, "server.port", "80"); Config.AddVariable(in, "SERVICE_PORT", "0");
+  ASSERT((Load(c, in) = Config.InvalidRange) & (err.source.layer = Config.FromEnvironment));
+  Config.Reset(in); Config.AddOverride(in, "server.port", "80"); Config.SetFile(in, Name, "server.port = 0");
+  ASSERT((Load(c, in) = Config.InvalidRange) & (err.source.layer = Config.FromFile))
+END Overrides;
+
+(* Each mistake in a declaration stops every load and says what is wrong. *)
+PROCEDURE Mistake(c: Config.Schema; message: STRING);
+VAR in: Config.Inputs; old: Config.Settings;
+BEGIN
+  ASSERT(Says(Config.Check(c, err), Config.InvalidSchema, "the program declares its settings wrongly: " + message));
+  Config.SetFile(in, Name, "not toml"); old := s;
+  ASSERT(Says(Load(c, in), Config.InvalidSchema, "the program declares its settings wrongly: " + message));
+  ASSERT(Config.Count(s) = Config.Count(old))
+END Mistake;
+
+PROCEDURE Declarations;
+VAR good, c: Config.Schema; i: INTEGER;
+BEGIN
+  Declare(good);
+  c := good; Config.Boolean(c, "ratio", TRUE); Mistake(c, "ratio is declared twice");
+  Config.Boolean(c, "note", TRUE); Mistake(c, "ratio is declared twice");      (* the first one counts *)
+  c := good; Config.Boolean(c, "server", TRUE); Mistake(c, "server and server.port cannot both be settings");
+  c := good; Config.Boolean(c, "server.port.x", TRUE); Mistake(c, "server.port.x and server.port cannot both be settings");
+  c := good; Config.Boolean(c, "server-port", TRUE); Config.Boolean(c, "serve", TRUE); ASSERT(Config.Check(c, err) = Config.Ok);
+  c := good; Config.Boolean(c, "", TRUE); Mistake(c, "\"\" is not a valid key");
+  c := good; Config.Boolean(c, "a..b", TRUE); Mistake(c, "\"a..b\" is not a valid key");
+  c := good; Config.Boolean(c, ".a", TRUE); Mistake(c, "\".a\" is not a valid key");
+  c := good; Config.Boolean(c, "a.", TRUE); Mistake(c, "\"a.\" is not a valid key");
+  c := good; Config.Boolean(c, "a b", TRUE); Mistake(c, "\"a b\" is not a valid key");
+  c := good; Config.Boolean(c, Repeat("k", Config.MaxKey), TRUE); ASSERT(Config.Check(c, err) = Config.Ok);
+  Config.Boolean(c, Repeat("k", Config.MaxKey + 1), TRUE); Mistake(c, "\"" + Repeat("k", Config.MaxKey) + "...\" is not a valid key");
+
+  c := good; Config.Integer(c, "x", 0, 1, 9); Mistake(c, "the default of x must be from 1 to 9, not \"0\"");
+  c := good; Config.Integer(c, "x", 5, 9, 1); Mistake(c, "the limits of x are not valid");
+  c := good; Config.Integer(c, "x", Math.MinInt, Math.MinInt, Math.MaxInt); ASSERT(Config.Check(c, err) = Config.Ok);
+  c := good; Config.Real(c, "x", 2.0, 0.0, 1.0); Mistake(c, "the default of x must be from 0.0 to 1.0, not \"2.0\"");
+  c := good; Config.Real(c, "x", 0.0, 0.0, 1.0 / 0.0); Mistake(c, "the limits of x are not valid");
+  c := good; Config.Real(c, "x", 0.0 / 0.0, 0.0, 1.0); Mistake(c, "the default of x must be from 0.0 to 1.0");
+  c := good; Config.Text(c, "x", "", 1, 9); Mistake(c, "the default of x must not be empty");
+  c := good; Config.Text(c, "x", "", -1, 9); Mistake(c, "the limits of x are not valid");
+  c := good; Config.Text(c, "x", "", 0, Config.MaxValue + 1); Mistake(c, "the limits of x are not valid");
+  c := good; Config.Choice(c, "x", "c", "a|b"); Mistake(c, "the default of x must be one of a, b, not \"c\"");
+  c := good; Config.Choice(c, "x", "a", "a|b|a"); Mistake(c, "the choices of x are empty or repeated");
+  c := good; Config.Choice(c, "x", "a", "a||b"); Mistake(c, "the choices of x are empty or repeated");
+  c := good; Config.Choice(c, "x", "a", ""); Mistake(c, "the choices of x are empty or repeated");
+  c := good; Config.Choice(c, "x", "a", "a"); ASSERT(Config.Check(c, err) = Config.Ok);
+
+  c := good; Config.Environment(c, "server.prot", "P"); Mistake(c, "\"server.prot\" is not declared before it is used");
+  c := good; Config.Secret(c, "nope"); Mistake(c, "\"nope\" is not declared before it is used");
+  c := good; Config.Required(c, "nope"); Mistake(c, "\"nope\" is not declared before it is used");
+  c := good; Config.Environment(c, "note", "OTHER"); Mistake(c, "note has two environment variables");
+  c := good; Config.Boolean(c, "x", TRUE); Config.Environment(c, "x", "NOTE");
+  Mistake(c, "environment variable NOTE is used for note and x");
+  c := good; Config.Boolean(c, "x", TRUE); Config.Environment(c, "x", "A=B"); Mistake(c, "\"A=B\" is not a valid variable name");
+  c := good; Config.Boolean(c, "x", TRUE); Config.Environment(c, "x", ""); Mistake(c, "\"\" is not a valid variable name");
+  c := good; Config.Boolean(c, "x", TRUE); Config.Environment(c, "x", "1A"); Mistake(c, "\"1A\" is not a valid variable name");
+  c := good; FOR i := Config.Count(s) + 1 TO Config.MaxSettings DO Config.Boolean(c, "k" + Strings.FromInt(i), TRUE) END;
+  ASSERT(Config.Check(c, err) = Config.Ok);
+  Config.Boolean(c, "last", TRUE); Mistake(c, "there are more than 256 settings")
+END Declarations;
+
+PROCEDURE Secrets;
+VAR c: Config.Schema; in: Config.Inputs; k: INTEGER; text: STRING;
+
+  PROCEDURE Hidden(want: INTEGER);
+  BEGIN
+    ASSERT(Load(c, in) = want); text := Config.Explain(err);
+    ASSERT((want = Config.Ok) OR Strings.StartsWith(text, "pin from "));
+    ASSERT(~Strings.Contains(text, "4711") & ~Strings.Contains(text, " 5"))
+  END Hidden;
+
+BEGIN
+  FOR k := 0 TO 3 DO
+    Fresh(c);
+    CASE k OF
+      0: Config.Integer(c, "pin", 1, 1, 10)
+    | 1: Config.Real(c, "pin", 1.0, 1.0, 10.0)
+    | 2: Config.Text(c, "pin", "x", 1, 4)
+    | 3: Config.Choice(c, "pin", "a", "a|b")
+    END;
+    Config.Environment(c, "pin", "PIN"); Config.Secret(c, "pin");
+    Config.Reset(in); Config.AddVariable(in, "PIN", "47110"); 
+    IF k = 3 THEN Hidden(Config.InvalidChoice) ELSE Hidden(Config.InvalidRange) END;
+    Config.Reset(in); Config.AddOverride(in, "pin", "4711x");
+    IF k = 3 THEN Hidden(Config.InvalidChoice) ELSIF k = 2 THEN Hidden(Config.InvalidRange) ELSE Hidden(Config.WrongType) END;
+    Config.Reset(in); Config.SetFile(in, Name, "pin = 47110");
+    IF k < 2 THEN Hidden(Config.InvalidRange) ELSE Hidden(Config.WrongType) END;
+    Config.Reset(in); Config.SetFile(in, Name, "pin = '47110'");
+    IF k < 2 THEN Hidden(Config.WrongType) ELSIF k = 2 THEN Hidden(Config.InvalidRange) ELSE Hidden(Config.InvalidChoice) END;
+    Config.Reset(in); Config.SetFile(in, Name, "pin = 47110.0");
+    IF k = 1 THEN Hidden(Config.InvalidRange) ELSE Hidden(Config.WrongType) END;
+    Config.Reset(in); Config.SetFile(in, Name, "pin = {x = 4711}"); Hidden(Config.WrongType);
+    Config.Reset(in); ASSERT(Load(c, in) = Config.Ok); ASSERT(Config.Show(s, "pin") = "(secret)")
+  END;
+  (* Not in an error about a file's syntax either, nor for a misspelt key. *)
+  Config.Reset(in); Config.SetFile(in, Name, "pin = 'a' 4711"); ASSERT(Load(c, in) = Config.Syntax);
+  ASSERT(~Strings.Contains(Config.Explain(err), "4711"));
+  Config.SetFile(in, Name, "pin = 47119999999999999999"); ASSERT(Load(c, in) = Config.InvalidRange);
+  ASSERT(~Strings.Contains(Config.Explain(err), "4711"));
+  Config.SetFile(in, Name, "pin = '4711'\npin = '4711'"); ASSERT(Load(c, in) = Config.Duplicate);
+  ASSERT(~Strings.Contains(Config.Explain(err), "4711"));
+  Config.SetFile(in, Name, "pni = '4711'"); ASSERT(Load(c, in) = Config.UnknownKey);
+  ASSERT(~Strings.Contains(Config.Explain(err), "4711"));
+  (* A secret default that breaks the limits is not shown. *)
+  Fresh(c); Config.Integer(c, "pin", 4711, 0, 9); Config.Secret(c, "pin");
+  Mistake(c, "the default of pin must be from 0 to 9")
+END Secrets;
+
+PROCEDURE Needed;
+VAR c: Config.Schema; in: Config.Inputs;
+BEGIN
+  Config.Text(c, "key", "", 1, 9); Config.Required(c, "key");
+  ASSERT(Says(Load(c, in), Config.Missing, "key: a value is required"));
+  Config.Environment(c, "key", "KEY");
+  ASSERT(Says(Load(c, in), Config.Missing, "key: a value is required, for example from environment variable KEY"));
+  Config.AddVariable(in, "KEY", ""); ASSERT(Load(c, in) = Config.Empty);
+  Config.Reset(in); Config.SetFile(in, Name, "key = 'a'"); ASSERT((Load(c, in) = Config.Ok) & (Config.GetText(s, "key") = "a"))
+END Needed;
+
+(* A failed load changes nothing, and an old value is a real copy. *)
+PROCEDURE Reload;
+VAR c: Config.Schema; in: Config.Inputs; old: Config.Settings;
+BEGIN
+  Declare(c); Config.SetFile(in, Name, "note = 'first'"); ASSERT(Load(c, in) = Config.Ok); old := s;
+  Config.AddVariable(in, "RATIO", "0.25"); Config.AddOverride(in, "server.port", "0");
+  ASSERT(Load(c, in) = Config.InvalidRange); ASSERT((Config.GetReal(s, "ratio") = 0.5) & (Config.GetText(s, "note") = "first"));
+  Config.Reset(in); Config.SetFile(in, "new", "note = 'second'"); ASSERT((Load(c, in) = Config.Ok) & (err.code = Config.Ok) & (err.key = ""));
+  ASSERT((Config.GetText(s, "note") = "second") & (Config.GetText(old, "note") = "first"));
+  ASSERT((Config.Origin(s, "note") = "new, line 1") & (Config.Origin(old, "note") = "service.toml, line 1"))
+END Reload;
+
+PROCEDURE Bounds;
+VAR c, many: Config.Schema; in: Config.Inputs; i: INTEGER; text: STRING;
+BEGIN
+  Declare(c);
+  FOR i := 1 TO Config.MaxSupplied DO Config.AddVariable(in, "OTHER", "") END; ASSERT(Load(c, in) = Config.Ok);
+  Config.AddVariable(in, "OTHER", "");
+  ASSERT(Says(Load(c, in), Config.TooLarge, "more than 512 values are supplied"));
+  Config.Reset(in); ASSERT(Load(c, in) = Config.Ok);
+
+  Fresh(many); Config.Text(many, "t", "", 0, Config.MaxValue); Config.Environment(many, "t", "T");
+  Config.AddVariable(in, "T", Repeat("x", Config.MaxValue));
+  ASSERT((Load(many, in) = Config.Ok) & (LEN(Config.GetText(s, "t")) = Config.MaxValue));
+  Config.Reset(in); Config.AddVariable(in, "T", Repeat("x", Config.MaxValue + 1));
+  ASSERT(Says(Load(many, in), Config.TooLarge, "t from environment variable T: the value is longer than 65536 characters"));
+
+  (* Every number fits into what an error shows of a value. *)
+  ASSERT((LEN(Strings.FromReal(-1.7976931348623157E308)) <= 40) & (LEN(Strings.FromReal(-2.2250738585072014E-308)) <= 40) & (LEN(Strings.FromInt(Math.MinInt)) <= 40));
+  (* A long text, and a limit of @oberon/toml. *)
+  ASSERT(File("note = '" + Repeat("x", 5000) + "'") = Config.Ok); ASSERT(LEN(Config.GetText(s, "note")) = 5000);
+  ASSERT((File("\nnote = '" + Repeat("x", 5001) + "'") = Config.InvalidRange) & (err.source.line = 2));
+  ASSERT((File("note = " + Repeat("[", 101)) = Config.TooLarge) & (err.source.line = 1));
+  ASSERT(Strings.EndsWith(Config.Explain(err), ": this is nested deeper than the limit"));
+
+  (* As many settings as there can be. *)
+  Fresh(many); text := "[k]\n";
+  FOR i := 1 TO Config.MaxSettings DO
+    Config.Integer(many, "k." + Strings.FromInt(i), 0, 0, 999); text := text + Strings.FromInt(i) + " = " + Strings.FromInt(i) + "\n"
+  END;
+  Config.Reset(in); Config.SetFile(in, Name, text); ASSERT(Load(many, in) = Config.Ok);
+  FOR i := 1 TO Config.MaxSettings DO ASSERT(Config.GetInt(s, "k." + Strings.FromInt(i)) = i) END
+END Bounds;
+
+PROCEDURE Names;
+VAR c: Config.Schema; index: INTEGER; name: STRING;
+BEGIN
+  index := 0; name := "keep"; ASSERT(~Config.NextVariable(c, index, name) & (name = "keep"));
+  Config.Boolean(c, "a", TRUE); Config.Boolean(c, "b", TRUE); Config.Environment(c, "b", "B");
+  Config.Boolean(c, "c", TRUE); Config.Environment(c, "c", "C"); index := -5;
+  ASSERT(Config.NextVariable(c, index, name) & (name = "B")); ASSERT(Config.NextVariable(c, index, name) & (name = "C"));
+  ASSERT(~Config.NextVariable(c, index, name) & (name = "C"))
+END Names;
+
+PROCEDURE Sections;
+VAR c, good: Config.Schema; in: Config.Inputs; routes, route, item: TOML.Value; i: INTEGER; path: STRING; old: Config.Settings;
+
+  PROCEDURE Has(text: STRING; want: INTEGER);
+  BEGIN Config.Reset(in); Config.SetFile(in, Name, text); ASSERT(Load(c, in) = want); Config.GetSection(s, "routes", routes)
+  END Has;
+
+BEGIN
+  Config.Text(c, "note", "", 0, 9); Config.Section(c, "routes"); Config.Section(c, "web.hosts"); good := c;
+  ASSERT(Load(c, in) = Config.Ok); Has("routes = 1", Config.WrongType);
+  ASSERT(Config.Explain(err) = "routes from service.toml, line 1: must be a table or an array, not an integer");
+  ASSERT(TOML.Kind(routes) = TOML.None); i := 0; ASSERT(~TOML.Next(routes, i, route));
+  ASSERT((Config.Show(s, "routes") = "nothing") & (Config.Origin(s, "routes") = "the default"));
+  (* An empty value has no place, but still a file. *)
+  Has("note = 'x'", Config.Ok);
+  ASSERT(Says(Config.Reject(s, routes, "needs routes", err), Config.Rejected, "service.toml: needs routes"));
+  Has("routes.x = 1", Config.Ok); ASSERT((TOML.Kind(routes) = TOML.Map) & (Config.Show(s, "routes") = "a table"));
+  Has("routes = []", Config.Ok); ASSERT((TOML.Kind(routes) = TOML.Array) & (TOML.Count(routes) = 0));
+  Has("[web.hosts.a]\nx = 1\n", Config.Ok); Config.GetSection(s, "web.hosts", item);
+  ASSERT((TOML.Count(item) = 1) & (TOML.GetInt(item, "a.x", i) = TOML.Ok) & (Config.Origin(s, "web.hosts") = "service.toml, line 1"));
+  Has("web.host = 1", Config.UnknownKey);
+
+  Has("note = 'x'\n[[routes]]\npath = '/'\n\n[[routes]]\npath = 'hunter2'\nfree = [1]", Config.Ok); old := s;
+  ASSERT((TOML.Count(routes) = 2) & (Config.Show(s, "routes") = "an array") & (Config.Origin(s, "routes") = "service.toml, line 2"));
+  i := 1; ASSERT(TOML.Next(routes, i, route) & (TOML.GetText(route, "path", path) = TOML.Ok) & (path = "hunter2"));
+  ASSERT(TOML.Get(route, "path", item) = TOML.Ok);
+  ASSERT(Says(Config.Reject(s, item, "must start with /", err), Config.Rejected, "routes[1].path from service.toml, line 6: must start with /"));
+  ASSERT((err.key = "routes[1].path") & (err.source.layer = Config.FromFile) & (err.source.line = 6) & (err.source.column = 1));
+  ASSERT(Says(Config.Reject(s, route, "a\nb", err), Config.Rejected, "routes[1] from service.toml, line 5: a?b"));
+  (* A section outlives a later load, failed or not. *)
+  Has("routes = 1", Config.WrongType); ASSERT(TOML.Count(routes) = 2);
+  Has("", Config.Ok); ASSERT(TOML.Kind(routes) = TOML.None);
+  Config.GetSection(old, "routes", routes); ASSERT(TOML.GetText(routes, "[0].path", path) = TOML.Ok); ASSERT(path = "/");
+
+  (* Only the file can hold a section. *)
+  Config.Reset(in); Config.AddOverride(in, "routes", "");
+  ASSERT(Says(Load(c, in), Config.WrongType, "routes from the command line: a section can only be in the file"));
+  Config.Reset(in); Config.AddOverride(in, "routes.x", "1"); ASSERT(Load(c, in) = Config.UnknownKey);
+  Config.Environment(c, "routes", "ROUTES"); Mistake(c, "routes is a section, which no environment variable can hold");
+  c := good; Config.Section(c, "note"); Mistake(c, "note is declared twice");
+  c := good; Config.Boolean(c, "routes", TRUE); Mistake(c, "routes is declared twice");
+  c := good; Config.Boolean(c, "routes.x", TRUE); Mistake(c, "routes.x and routes cannot both be settings");
+  c := good; Config.Section(c, "web"); Mistake(c, "web and web.hosts cannot both be settings");
+
+  c := good; Config.Required(c, "routes"); Config.Secret(c, "routes");
+  Config.Reset(in); ASSERT(Says(Load(c, in), Config.Missing, "routes: a value is required"));
+  Has("routes = 4711", Config.WrongType); ASSERT(~Strings.Contains(Config.Explain(err), "4711"));
+  Has("[routes]", Config.Ok); ASSERT(Config.Show(s, "routes") = "(secret)"); ASSERT(TOML.Kind(routes) = TOML.Map)
+END Sections;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Defaults; Layers; Files; Values; Overrides; Declarations; Secrets; Needed; Reload; Names; Sections; Bounds
+RETURN 0
+END main;
+END Main.

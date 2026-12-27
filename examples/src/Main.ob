@@ -1,0 +1,59 @@
+(* A service reads its settings: defaults, then service.toml if it exists,
+   then environment variables, then what the command line said. *)
+MODULE Main;
+IMPORT Config, System := Config.System, Console := IO.Console;
+
+PROCEDURE Declare(VAR c: Config.Schema);
+BEGIN
+  Config.Integer(c, "server.port", 8080, 1, 65535);  Config.Environment(c, "server.port", "SERVICE_PORT");
+  Config.Text(c, "server.host", "localhost", 1, 253);
+  Config.Real(c, "server.timeout", 30.0, 0.1, 600.0);   (* seconds *)
+  Config.Choice(c, "log.level", "info", "debug|info|warning");
+  Config.Text(c, "db.password", "", 0, 100);         Config.Environment(c, "db.password", "SERVICE_DB_PASSWORD");
+  Config.Secret(c, "db.password")
+END Declare;
+
+(* The same without a file or an environment, as in a test. *)
+PROCEDURE Offline;
+VAR c: Config.Schema; in: Config.Inputs; settings: Config.Settings; err: Config.Error;
+BEGIN
+  Declare(c);
+  Config.SetFile(in, "service.toml", """
+    log.level = "debug"
+
+    [server]
+    port = 9000
+    timeout = 2
+    """);
+  Config.AddVariable(in, "SERVICE_PORT", "9001");
+  ASSERT(Config.Load(c, in, settings, err) = Config.Ok);
+  ASSERT(Config.GetReal(settings, "server.timeout") = 2.0);
+  ASSERT(Config.Origin(settings, "server.timeout") = "service.toml, line 5");
+  ASSERT(Config.Origin(settings, "server.port") = "environment variable SERVICE_PORT")
+END Offline;
+
+PROCEDURE main(): INTEGER;
+VAR schema: Config.Schema; line: Config.Inputs; settings: Config.Settings; err: Config.Error; exit: INTEGER;
+BEGIN
+  Offline; Declare(schema);
+  Config.AddOverride(line, "server.port", "9002");   (* from --port 9002, say *)
+  exit := 0;
+  IF System.LoadOptional(schema, "service.toml", line, settings, err) # Config.Ok THEN
+    exit := 1 + Console.ErrorLine(Config.Explain(err))
+  ELSE
+    ASSERT(Config.GetInt(settings, "server.port") = 9002);
+    ASSERT(Config.Origin(settings, "server.port") = "the command line");
+    ASSERT(Config.GetText(settings, "server.host") = "localhost");
+    ASSERT(Console.PrintLine("listening on " + Config.GetText(settings, "server.host") + ":" +
+                             Config.Show(settings, "server.port")) = 0);
+
+    (* A failed reload changes nothing. *)
+    Config.AddOverride(line, "log.level", "loud");
+    ASSERT(System.LoadOptional(schema, "service.toml", line, settings, err) = Config.InvalidChoice);
+    ASSERT(Config.Explain(err) =
+           "log.level from the command line: must be one of debug, info, warning, not \"loud\"");
+    ASSERT(Config.GetText(settings, "log.level") = "info")
+  END
+RETURN exit
+END main;
+END Main.

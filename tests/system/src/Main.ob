@@ -1,0 +1,137 @@
+(* The real file and the real environment. Files are made in the current
+   directory, which must have no service.toml and no folder, and are removed at the end. The program starts itself again with a chosen
+   environment, and uses /bin/chmod to make a file unreadable. *)
+MODULE Main;
+IMPORT Config, TOML, System := Config.System, Files := IO.Files, IO, Directories := IO.Directories,
+       Process, Children := Process.Children, Strings := Text;
+
+CONST Path = "service.toml";
+
+VAR c: Config.Schema; s: Config.Settings; err: Config.Error;
+
+PROCEDURE Declare;
+BEGIN
+  Config.Integer(c, "server.port", 8080, 1, 65535); Config.Environment(c, "server.port", "CONFIG_TEST_PORT");
+  Config.Text(c, "note", "default", 0, 99); Config.Environment(c, "note", "CONFIG_TEST_NOTE");
+  Config.Text(c, "other", "default", 0, 99); Config.Environment(c, "other", "CONFIG_TEST_OTHER")
+END Declare;
+
+PROCEDURE Write(text: STRING);
+VAR report: Files.Report;
+BEGIN ASSERT(Files.Replace(Path, Strings.Encode(text), report) = IO.Ok)
+END Write;
+
+(* Started with PORT=9001, an empty NOTE, and no OTHER. *)
+PROCEDURE Child;
+VAR in: Config.Inputs; old: INTEGER;
+BEGIN
+  Write("server.port = 9000\nnote = 'file'\nother = 'file'\n");
+  ASSERT(System.Load(c, Path, in, s, err) = Config.Ok);
+  ASSERT((Config.GetInt(s, "server.port") = 9001) & (Config.Origin(s, "server.port") = "environment variable CONFIG_TEST_PORT"));
+  ASSERT((Config.GetText(s, "note") = "") & (Config.Origin(s, "note") = "environment variable CONFIG_TEST_NOTE"));
+  ASSERT((Config.GetText(s, "other") = "file") & (Config.Origin(s, "other") = "service.toml, line 3"));
+  Config.AddOverride(in, "server.port", "9002");
+  ASSERT((System.Load(c, Path, in, s, err) = Config.Ok) & (Config.GetInt(s, "server.port") = 9002));
+  (* ReadEnvironment adds to what is there. A repeated variable is refused. *)
+  Config.AddVariable(in, "CONFIG_TEST_PORT", "1"); old := Config.GetInt(s, "server.port");
+  ASSERT((System.Load(c, Path, in, s, err) = Config.Duplicate) & (Config.GetInt(s, "server.port") = old))
+END Child;
+
+PROCEDURE Start(program: STRING; args: ARRAY OF STRING; count: INTEGER; env: ARRAY OF STRING; variables: INTEGER);
+VAR child: Children.Child; setup: Children.Setup; outcome: Children.Outcome;
+BEGIN
+  ASSERT(Children.StartWith(child, program, args, count, env, variables, setup) = Children.Ok);
+  ASSERT(Children.Wait(child, 20000, outcome) = Children.Ok);
+  ASSERT(Children.Succeeded(outcome))
+END Start;
+
+(* A getter stops the program and names the key on stderr. *)
+PROCEDURE Stops(program, mistake, line: STRING);
+VAR args, env: ARRAY 5 OF STRING; child: Children.Child; setup: Children.Setup; outcome: Children.Outcome;
+    text: STRING; report: Files.Report;
+BEGIN
+  args[0] := "-c"; args[1] := "exec \"$0\" stop \"$1\" 2>stderr.txt"; args[2] := program; args[3] := mistake;
+  ASSERT(Children.StartWith(child, "/bin/sh", args, 4, env, 0, setup) = Children.Ok);
+  ASSERT(Children.Wait(child, 20000, outcome) = Children.Ok);
+  ASSERT((Children.Kind(outcome) = Children.Exited) & (Children.Code(outcome) = 1));
+  ASSERT(Files.ReadText("stderr.txt", 10000, text, report) = IO.Ok);
+  ASSERT(Strings.StartsWith(text, line + "\n"))
+END Stops;
+
+PROCEDURE Mistake(mistake: STRING): INTEGER;
+VAR in: Config.Inputs; n: INTEGER; section: TOML.Value; x: REAL; b: BOOLEAN; t: STRING;
+BEGIN
+  IF mistake # "empty" THEN ASSERT(Config.Load(c, in, s, err) = Config.Ok) END;
+  IF mistake = "int" THEN n := Config.GetInt(s, "note") ELSIF mistake = "real" THEN x := Config.GetReal(s, "server.port")
+  ELSIF mistake = "bool" THEN b := Config.GetBool(s, "note") ELSIF mistake = "text" THEN t := Config.GetText(s, "server.port")
+  ELSIF mistake = "section" THEN Config.GetSection(s, "note", section)
+  ELSIF mistake = "no section" THEN Config.GetSection(s, "routes", section)
+  ELSIF mistake = "show" THEN t := Config.Show(s, "a\nb") ELSE n := Config.GetInt(s, "server.prot") END
+RETURN 0
+END Mistake;
+
+PROCEDURE Parent;
+VAR in, kept: Config.Inputs; report: Files.Report; args, env: ARRAY 2 OF STRING; big, program: STRING; why: INTEGER; bad: Config.Schema;
+    large: Config.Settings;
+BEGIN
+  (* No file. *)
+  ASSERT(System.LoadOptional(c, Path, in, s, err) = Config.Ok); ASSERT((err.code = Config.Ok) & (Config.GetInt(s, "server.port") = 8080));
+  Config.AddOverride(in, "server.port", "81");
+  ASSERT(System.Load(c, Path, in, s, err) = Config.FileMissing);
+  ASSERT((Config.Explain(err) = "service.toml: the file does not exist") & (Config.GetInt(s, "server.port") = 8080));
+  ASSERT((System.LoadOptional(c, Path, in, s, err) = Config.Ok) & (Config.GetInt(s, "server.port") = 81));
+  Config.Reset(in);
+
+  (* A mistake in the declaration comes before anything is read. *)
+  Config.Integer(bad, "x", 0, 1, 2); ASSERT(System.Load(bad, Path, in, s, err) = Config.InvalidSchema);
+
+  (* A good file, then a bad one: the old settings stay. *)
+  Write("server.port = 9000"); ASSERT(System.LoadOptional(c, Path, in, s, err) = Config.Ok);
+  ASSERT((Config.GetInt(s, "server.port") = 9000) & (Config.Origin(s, "server.port") = "service.toml, line 1"));
+  Write("server.port = 0"); ASSERT(System.LoadOptional(c, Path, in, s, err) = Config.InvalidRange);
+  ASSERT(Config.Explain(err) = "server.port from service.toml, line 1: must be from 1 to 65535, not \"0\"");
+  ASSERT(Config.GetInt(s, "server.port") = 9000);
+  (* Reading a file by itself, and inputs left alone on failure. *)
+  Write("note = 'x'"); ASSERT(System.ReadFile(kept, Path, err) = Config.Ok); ASSERT(System.ReadFile(kept, "nope", err) = Config.FileMissing);
+  ASSERT((Config.Load(c, kept, s, err) = Config.Ok) & (Config.GetText(s, "note") = "x"));
+
+  (* An optional file that is there but cannot be read is an error. *)
+  ASSERT(Directories.Create("folder", why) = IO.Ok);
+  ASSERT(System.LoadOptional(c, "folder", in, s, err) = Config.CannotRead);
+  ASSERT(Config.Explain(err) = "folder: it is a directory, not a file");
+  ASSERT((System.LoadOptional(c, "", in, s, err) = Config.CannotRead) & (Config.Explain(err) = "the file: this is not a valid path"));
+  ASSERT(Strings.Repeat("#", Config.MaxFile, big)); Write(big); ASSERT(System.Load(c, Path, in, large, err) = Config.Ok);
+  Write(big + "\n"); ASSERT(System.Load(c, Path, in, s, err) = Config.TooLarge);
+  ASSERT(Config.Explain(err) = "service.toml: the file is larger than 16 MiB");
+
+  (* In a child with a chosen environment. *)
+  args[0] := "child"; env[0] := "CONFIG_TEST_PORT=9001"; env[1] := "CONFIG_TEST_NOTE=";
+  ASSERT(Process.ProgramName(program) = Process.Ok); Start(program, args, 1, env, 2);
+
+  Stops(program, "key", "Config: the setting \"server.prot\" is not declared");
+  Stops(program, "show", "Config: the setting \"a?b\" is not declared");
+  Stops(program, "empty", "Config: the setting \"server.prot\" is read, but no settings are loaded");
+  Stops(program, "int", "Config: the setting \"note\" is not an Integer");
+  Stops(program, "real", "Config: the setting \"server.port\" is not a Real");
+  Stops(program, "bool", "Config: the setting \"note\" is not a Boolean");
+  Stops(program, "section", "Config: the setting \"note\" is not a Section");
+  Stops(program, "no section", "Config: the setting \"routes\" is not declared");
+  Stops(program, "text", "Config: the setting \"server.port\" is not a Text or a Choice");
+
+  args[0] := "000"; args[1] := Path; Start("/bin/chmod", args, 2, env, 0);
+  ASSERT(System.LoadOptional(c, Path, in, s, err) = Config.CannotRead);
+  ASSERT(Config.Explain(err) = "service.toml: no permission to read the file");
+  ASSERT((Files.Remove(Path, why) = IO.Ok) & (Files.Remove("stderr.txt", why) = IO.Ok) & (Directories.Remove("folder", why) = IO.Ok));
+  ASSERT(Config.GetText(s, "note") = "x")
+END Parent;
+
+PROCEDURE main(): INTEGER;
+VAR mistake: STRING; exit: INTEGER;
+BEGIN
+  Declare; exit := 0;
+  IF Process.ArgumentCount() = 1 THEN Child
+  ELSIF Process.Argument(1, mistake) = Process.Ok THEN exit := Mistake(mistake)
+  ELSE Parent END
+RETURN exit
+END main;
+END Main.

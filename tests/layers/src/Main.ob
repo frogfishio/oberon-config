@@ -1,0 +1,100 @@
+(* Compares loads with stored answers of a model of the layering (Cases), and loads
+   made from a seed with a second model (Loads). With a seed and a count as arguments
+   it compares that many instead: main 7 100000 *)
+MODULE Main;
+IMPORT Config, TOML, Cases, Loads, Console := IO.Console, Process, Strings := Text;
+
+VAR schema: Config.Schema; settings: Config.Settings; loaded, refused: INTEGER;
+
+PROCEDURE Name(code: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE code OF
+    Config.UnknownKey: s := "UnknownKey" | Config.Duplicate: s := "Duplicate" | Config.Empty: s := "Empty"
+  | Config.WrongType: s := "WrongType" | Config.InvalidRange: s := "InvalidRange" | Config.InvalidChoice: s := "InvalidChoice"
+  ELSE s := "status " + Strings.FromInt(code) END
+RETURN s
+END Name;
+
+PROCEDURE Value(key: STRING): STRING;
+VAR s: STRING; section: TOML.Value;
+BEGIN
+  IF key = "server.port" THEN s := Strings.FromInt(Config.GetInt(settings, key))
+  ELSIF key = "server.timeout" THEN s := Strings.FromReal(Config.GetReal(settings, key))
+  ELSIF key = "server.tls.verify" THEN s := Strings.FromBool(Config.GetBool(settings, key))
+  ELSIF key = "web.routes" THEN
+    Config.GetSection(settings, key, section); s := Config.Show(settings, key) + " of " + Strings.FromInt(TOML.Count(section))
+  ELSE s := Config.GetText(settings, key) END
+RETURN s
+END Value;
+
+PROCEDURE All(): STRING;
+VAR s: STRING; i: INTEGER; from: Config.Source;
+BEGIN
+  FOR i := 0 TO Config.Count(settings) - 1 DO
+    Config.GetSource(settings, Config.KeyAt(settings, i), from);
+    s := s + Value(Config.KeyAt(settings, i)) + "/" + Strings.FromInt(from.layer) + "/" + from.name + "/" +
+         Strings.FromInt(from.line) + "/" + Strings.FromInt(from.index) + ";"
+  END
+RETURN s
+END All;
+
+(* list is NAME=value;NAME=value; *)
+PROCEDURE Supply(VAR in: Config.Inputs; list: STRING; variables: BOOLEAN);
+VAR rest, item, tail, name, value: STRING;
+BEGIN
+  rest := list;
+  WHILE Strings.Cut(rest, ";", item, tail) DO
+    ASSERT(Strings.Cut(item, "=", name, value));
+    IF variables THEN Config.AddVariable(in, name, value) ELSE Config.AddOverride(in, name, value) END;
+    rest := tail
+  END
+END Supply;
+
+PROCEDURE Case(file, variables, overrides, want: STRING);
+VAR in: Config.Inputs; err: Config.Error; status: INTEGER; got, old: STRING;
+BEGIN
+  IF file # "-" THEN Config.SetFile(in, "app.toml", file) END;
+  Supply(in, overrides, FALSE); Supply(in, variables, TRUE);
+  old := All(); status := Config.Load(schema, in, settings, err); ASSERT(status = err.code);
+  IF status = Config.Ok THEN INC(loaded); got := All()
+  ELSE
+    INC(refused); ASSERT(All() = old);
+    got := Name(status) + " " + err.key + " " + Strings.FromInt(err.source.layer) + " " +
+           Strings.FromInt(err.source.line) + " " + Strings.FromInt(err.source.index)
+  END;
+  IF got # want THEN ASSERT(Console.ErrorLine(file + "\ngot  " + got + "\nwant " + want) = 0) END;
+  ASSERT(got = want)
+END Case;
+
+PROCEDURE Compare(seed, count: INTEGER);
+VAR m: Loads.Maker; load: Loads.Load; i, good: INTEGER;
+BEGIN
+  Loads.Start(m, seed); good := 0; loaded := 0; refused := 0;
+  FOR i := 1 TO count DO Loads.Next(m, load); INC(good, ORD(load.good)); Case(load.file, load.variables, load.overrides, load.want) END;
+  ASSERT((loaded = good) & (refused = count - good));
+  (* Both kinds are there. *)
+  ASSERT((count < 100) OR (loaded > count DIV 4) & (refused > count DIV 4));
+  ASSERT(Console.PrintLine(Strings.FromInt(count) + " loads, " + Strings.FromInt(refused) + " of them refused, are the same") = 0)
+END Compare;
+
+PROCEDURE Argument(i, default: INTEGER): INTEGER;
+VAR s: STRING; bad: INTEGER;
+BEGIN IF Process.Argument(i, s) = Process.Ok THEN ASSERT(Strings.ParseInt(s, default, bad) = 0) END
+RETURN default
+END Argument;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Config.Integer(schema, "server.port", 8080, 1, 65535); Config.Environment(schema, "server.port", "PORT");
+  Config.Real(schema, "server.timeout", 0.5, -2.0, 1000.0); Config.Environment(schema, "server.timeout", "TIMEOUT");
+  Config.Boolean(schema, "server.tls.verify", FALSE); Config.Environment(schema, "server.tls.verify", "VERIFY");
+  Config.Text(schema, "server.host", "localhost", 1, 12); Config.Environment(schema, "server.host", "HOST");
+  Config.Choice(schema, "log.level", "info", "debug|info|warning");
+  Config.Text(schema, "note", "", 0, 6); Config.Environment(schema, "note", "NOTE");
+  Config.Section(schema, "web.routes");
+  IF Argument(1, 0) = 0 THEN Cases.All(Case); ASSERT((loaded = 641) & (refused = 911)) END;
+  Compare(Argument(0, 20261227), Argument(1, 3000))
+RETURN 0
+END main;
+END Main.
