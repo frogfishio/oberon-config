@@ -1,0 +1,177 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT C := Config, Text;
+PROCEDURE Overrides;
+VAR schema: C.Schema; inputs: C.Inputs; settings: C.Settings; issue: C.Issue;
+    value, layer, index: INTEGER; flag: BOOLEAN; text: STRING;
+BEGIN
+  C.Init(schema); C.Clear(inputs);
+  ASSERT(C.Integer(schema, "number", 0, (-9223372036854775807-1), 9223372036854775807) = C.Ok);
+  ASSERT(C.Boolean(schema, "enabled", FALSE) = C.Ok);
+  ASSERT(C.String(schema, "name", "default") = C.Ok);
+  ASSERT(C.EnvironmentKey(schema, "number", "NUMBER") = C.Ok);
+  ASSERT(C.EnvironmentKey(schema, "enabled", "ENABLED") = C.Ok);
+  ASSERT(C.EnvironmentKey(schema, "name", "NAME") = C.Ok);
+  ASSERT(C.EnvironmentKey(schema, "name", "NUMBER") = C.Duplicate);
+  ASSERT(C.Override(inputs, C.Environment, "NUMBER", "-9223372036854775808", 7) = C.Ok);
+  ASSERT(C.Override(inputs, C.Environment, "ENABLED", "true", 8) = C.Ok);
+  ASSERT(C.Override(inputs, C.Environment, "NAME", "", 9) = C.Ok);
+  ASSERT((C.Resolve(schema, inputs, settings, issue) = C.Ok) & (issue.code = C.Ok));
+  ASSERT(C.GetInt(settings, "number", value) & (value = (-9223372036854775807-1)));
+  ASSERT(C.GetBool(settings, "enabled", flag) & flag);
+  ASSERT(C.GetText(settings, "name", text) & (text = ""));
+  ASSERT(C.OriginName(settings, "number", text) & (text = "NUMBER"));
+  ASSERT(C.Origin(settings, "number", layer, index) & (layer = C.Environment) & (index = 7));
+  C.Clear(inputs); ASSERT(C.Override(inputs, C.Argument, "number", "9223372036854775807", 3) = C.Ok);
+  ASSERT(C.Resolve(schema, inputs, settings, issue) = C.Ok);
+  ASSERT(C.GetInt(settings, "number", value) & (value = 9223372036854775807));
+  text := "unchanged"; ASSERT(~C.OriginName(settings, "number", text) & (text = "unchanged"));
+  C.Clear(inputs); ASSERT(C.Override(inputs, C.Environment, "NUMBER", "9223372036854775808", 2) = C.Ok);
+  ASSERT(C.Override(inputs, C.Argument, "number", "5", 1) = C.Ok);
+  ASSERT((C.Resolve(schema, inputs, settings, issue) = C.Range) & (issue.layer = C.Environment));
+  ASSERT(C.GetInt(settings, "number", value) & (value = 9223372036854775807));
+  C.Clear(inputs); ASSERT(C.Override(inputs, C.Environment, "NUMBER", "", 2) = C.Ok);
+  ASSERT(C.Resolve(schema, inputs, settings, issue) = C.InvalidInput);
+  C.Clear(inputs); ASSERT(C.Override(inputs, C.Environment, "ENABLED", "", 2) = C.Ok);
+  ASSERT(C.Resolve(schema, inputs, settings, issue) = C.InvalidInput);
+  C.Clear(inputs); ASSERT(C.Override(inputs, C.Environment, "NUMBER", "2", 0) = C.Ok);
+  ASSERT(C.Put(inputs, C.Environment, "number", C.Int, 3, 0) = C.Ok);
+  ASSERT(C.Resolve(schema, inputs, settings, issue) = C.Duplicate);
+  C.Clear(inputs); ASSERT(C.Put(inputs, C.File, "number", C.Int, 6, 12) = C.Ok);
+  ASSERT(C.FileSource(inputs, "number", "settings.toml") = C.Ok);
+  ASSERT(C.Resolve(schema, inputs, settings, issue) = C.Ok);
+  ASSERT(C.OriginName(settings, "number", text) & (text = "settings.toml"))
+END Overrides;
+
+PROCEDURE AliasDistinctFileKeys;
+VAR schema: C.Schema; inputs: C.Inputs; settings: C.Settings; issue: C.Issue; value: INTEGER;
+BEGIN
+  C.Init(schema); C.Clear(inputs);
+  ASSERT(C.Integer(schema, "PORT", 0, 0, 100) = C.Ok);
+  ASSERT(C.Integer(schema, "server.port", 0, 0, 100) = C.Ok);
+  ASSERT(C.EnvironmentKey(schema, "server.port", "PORT") = C.Ok);
+  ASSERT(C.Put(inputs, C.File, "PORT", C.Int, 11, 1) = C.Ok);
+  ASSERT(C.Put(inputs, C.File, "server.port", C.Int, 22, 2) = C.Ok);
+  ASSERT(C.Resolve(schema, inputs, settings, issue) = C.Ok);
+  ASSERT(C.GetInt(settings, "PORT", value) & (value = 11));
+  ASSERT(C.GetInt(settings, "server.port", value) & (value = 22))
+END AliasDistinctFileKeys;
+
+PROCEDURE CallerStorage;
+VAR s: C.SchemaState; i: C.InputState; r, smallResult: C.ResultState; issue: C.Issue;
+    schema: ARRAY 87 OF C.Entry; inputs: ARRAY 258 OF C.Entry;
+    result, scratch: ARRAY 87 OF C.Entry; seen: ARRAY 87 OF SET;
+    short: ARRAY 86 OF C.Entry; shortSeen: ARRAY 86 OF SET;
+    value, layer, index, j, rc: INTEGER; text: STRING; flag: BOOLEAN;
+BEGIN
+  ASSERT(C.InitWith(s, schema)); ASSERT(C.ClearWith(i, inputs)); ASSERT(C.ClearResultWith(r, result)); ASSERT(C.ClearResultWith(smallResult, short));
+  FOR j := 0 TO 85 DO
+    ASSERT(C.IntegerWith(s, schema, "key" + Text.FromInt(j), 0, 0, 9) = C.Ok)
+  END;
+  rc := C.StringWith(s, schema, "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk", "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv");
+  ASSERT(rc = C.Ok);
+  ASSERT(C.IntegerWith(s, schema, "overflow", 0, 0, 9) = C.InvalidInput);
+  ASSERT(C.EnvironmentKeyWith(s, schema, "key0", "ENV_ZERO") = C.Ok);
+  FOR j := 0 TO 85 DO
+    ASSERT(C.PutWith(i, inputs, C.File, "key" + Text.FromInt(j), C.Int, 1, j) = C.Ok);
+    ASSERT(C.PutWith(i, inputs, C.Environment, "key" + Text.FromInt(j), C.Int, 2, j) = C.Ok);
+    ASSERT(C.PutWith(i, inputs, C.Argument, "key" + Text.FromInt(j), C.Int, 3, j) = C.Ok)
+  END;
+  ASSERT(C.PutWith(i, inputs, C.File, "extra", C.Int, 1, 0) = C.InvalidInput);
+  ASSERT(C.ResolveWith(s, schema, i, inputs, r, result, short, seen, issue) = C.InvalidInput);
+  ASSERT(C.ResolveWith(s, schema, i, inputs, r, result, scratch, shortSeen, issue) = C.InvalidInput);
+  ASSERT(C.ResolveWith(s, schema, i, inputs, r, short, scratch, seen, issue) = C.InvalidInput);
+  ASSERT(C.ResolveWith(s, schema, i, inputs, smallResult, short, scratch, seen, issue) = C.InvalidInput);
+  ASSERT((C.ResolveWith(s, schema, i, inputs, r, result, scratch, seen, issue) = C.Ok) & (issue.code = C.Ok));
+  ASSERT(C.GetIntWith(r, result, "key85", value) & (value = 3));
+  ASSERT(C.OriginWith(r, result, "key85", layer, index) & (layer = C.Argument) & (index = 85));
+  ASSERT(C.ResolveWith(s, schema, i, inputs, r, result, short, seen, issue) = C.InvalidInput);
+  ASSERT(C.GetIntWith(r, result, "key85", value) & (value = 3));
+  ASSERT(C.OriginWith(r, result, "key85", layer, index) & (layer = C.Argument) & (index = 85));
+  ASSERT(C.GetTextWith(r, result, "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk", text) & (LEN(text) = 260));
+  ASSERT(~C.GetIntWith(r, short, "key85", value));
+  ASSERT(C.ClearWith(i, inputs));
+  ASSERT(C.OverrideWith(i, inputs, C.Environment, "ENV_ZERO", "5", 17) = C.Ok);
+  ASSERT(C.ResolveWith(s, schema, i, inputs, r, result, scratch, seen, issue) = C.Ok);
+  ASSERT(C.GetIntWith(r, result, "key0", value) & (value = 5));
+  ASSERT(C.OriginNameWith(r, result, "key0", text) & (text = "ENV_ZERO"));
+  ASSERT(C.ClearWith(i, inputs));
+  ASSERT(C.PutWith(i, inputs, C.File, "key0", C.Int, 10, 19) = C.Ok);
+  ASSERT(C.ResolveWith(s, schema, i, inputs, r, result, scratch, seen, issue) = C.Range);
+  ASSERT(C.GetIntWith(r, result, "key0", value) & (value = 5));
+  ASSERT((issue.layer = C.File) & (issue.index = 19));
+  ASSERT(C.ClearWith(i, inputs)); ASSERT(C.InitWith(s, schema));
+  ASSERT(C.BooleanWith(s, schema, "flag", FALSE) = C.Ok);
+  ASSERT(C.StringWith(s, schema, "message", "default") = C.Ok);
+  ASSERT(C.PutTextWith(i, inputs, C.File, "message", "updated", 7) = C.Ok);
+  ASSERT(C.FileSourceWith(i, inputs, "message", "settings.toml") = C.Ok);
+  ASSERT(C.PutWith(i, inputs, C.Argument, "flag", C.Bool, 1, 6) = C.Ok);
+  ASSERT(C.IntegerWith(s, schema, "fresh", 8, 0, 9) = C.Ok);
+  ASSERT(C.ResolveWith(s, schema, i, inputs, r, result, scratch, seen, issue) = C.Ok);
+  ASSERT(~C.GetIntWith(r, result, "key0", value));
+  ASSERT(C.GetIntWith(r, result, "fresh", value) & (value = 8));
+  ASSERT(C.GetBoolWith(r, result, "flag", flag) & flag);
+  ASSERT(C.GetTextWith(r, result, "message", text) & (text = "updated"));
+  ASSERT(C.OriginNameWith(r, result, "message", text) & (text = "settings.toml"));
+  ASSERT(C.ClearResultWith(r, result)); ASSERT(~C.GetIntWith(r, result, "fresh", value))
+END CallerStorage;
+
+PROCEDURE main(): INTEGER;
+VAR schema: C.Schema; inputs: C.Inputs; settings: C.Settings; issue: C.Issue;
+  value, layer, index: INTEGER; enabled: BOOLEAN; text: STRING;
+BEGIN
+  C.Init(schema); C.Clear(inputs);
+  ASSERT(C.Integer(schema, "port", 8080, 1, 65535) = C.Ok);
+  ASSERT(C.Boolean(schema, "enabled", TRUE) = C.Ok);
+  ASSERT(C.String(schema, "server.name", "default") = C.Ok);
+  ASSERT(C.String(schema, "server", "bad") = C.Duplicate);
+  ASSERT(C.String(schema, "a..b", "bad") = C.InvalidInput);
+  ASSERT(C.String(schema, "bad key", "bad") = C.InvalidInput);
+  ASSERT(C.String(schema, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bad") = C.InvalidInput);
+  ASSERT(C.String(schema, "too_long", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") = C.InvalidInput);
+  ASSERT(C.PutText(inputs, C.File, "server.name", "x", -1) = C.InvalidInput);
+  ASSERT(C.Resolve(schema, inputs, settings, issue) = C.Ok);
+  ASSERT(C.GetInt(settings, "port", value) & (value = 8080));
+  ASSERT(C.GetBool(settings, "enabled", enabled) & enabled);
+  ASSERT(C.PutText(inputs, C.File, "server.name", "file", 2) = C.Ok);
+  ASSERT(C.PutText(inputs, C.Environment, "server.name", "env", 3) = C.Ok);
+  ASSERT(C.Put(inputs, C.Argument, "port", C.Int, 9002, 4) = C.Ok);
+  ASSERT(C.Put(inputs, C.File, "port", C.Int, 9000, 12) = C.Ok);
+  ASSERT(C.Put(inputs, C.Environment, "port", C.Int, 9001, 0) = C.Ok);
+  ASSERT(C.Resolve(schema, inputs, settings, issue) = C.Ok);
+  ASSERT(C.GetInt(settings, "port", value) & (value = 9002));
+  ASSERT(C.GetText(settings, "server.name", text) & (text = "env"));
+  ASSERT(C.Origin(settings, "port", layer, index) & (layer = C.Argument) & (index = 4));
+  ASSERT(C.Put(inputs, C.File, "port", C.Int, 5, 20) = C.Duplicate);
+  C.Clear(inputs);
+  ASSERT(C.Put(inputs, C.File, "port", C.Int, 0, 5) = C.Ok);
+  ASSERT(C.Put(inputs, C.Argument, "port", C.Int, 9002, 4) = C.Ok);
+  ASSERT((C.Resolve(schema, inputs, settings, issue) = C.Range) & (issue.layer = C.File));
+  ASSERT(C.GetInt(settings, "port", value)); ASSERT(value = 9002);
+  ASSERT((issue.layer = C.File) & (issue.index = 5));
+  ASSERT(C.GetText(settings, "server.name", text)); ASSERT(text = "env");
+  C.Clear(inputs); ASSERT(C.PutText(inputs, C.File, "port", "bad", 7) = C.Ok);
+  ASSERT(C.Resolve(schema, inputs, settings, issue) = C.WrongType);
+  ASSERT(C.GetInt(settings, "port", value)); ASSERT(value = 9002);
+  text := "unchanged"; ASSERT(~C.GetText(settings, "missing", text) & (text = "unchanged"));
+  C.Clear(inputs); ASSERT(C.Put(inputs, C.File, "unknown", C.Int, 1, 8) = C.Ok);
+  ASSERT(C.Resolve(schema, inputs, settings, issue) = C.InvalidInput);
+  ASSERT(C.GetInt(settings, "port", value)); ASSERT(value = 9002);
+  ASSERT((issue.key = "unknown") & (issue.index = 8));
+  C.Clear(inputs);
+  ASSERT(C.Put(inputs, C.File, "port", C.Int, 9000, 12) = C.Ok);
+  ASSERT(C.Put(inputs, C.Environment, "port", C.Int, 9001, 2) = C.Ok);
+  ASSERT(C.Resolve(schema, inputs, settings, issue) = C.Ok);
+  ASSERT(C.GetInt(settings, "port", value) & (value = 9001));
+  ASSERT(C.Origin(settings, "port", layer, index) & (layer = C.Environment) & (index = 2));
+  C.Clear(inputs); ASSERT(C.Put(inputs, C.File, "port", C.Int, 9000, 12) = C.Ok);
+  ASSERT(C.Resolve(schema, inputs, settings, issue) = C.Ok);
+  ASSERT(C.GetInt(settings, "port", value) & (value = 9000));
+  ASSERT(C.Origin(settings, "port", layer, index) & (layer = C.File) & (index = 12));
+  C.Clear(inputs); ASSERT(C.Resolve(schema, inputs, settings, issue) = C.Ok);
+  ASSERT(C.GetInt(settings, "port", value) & (value = 8080));
+  ASSERT(C.Origin(settings, "port", layer, index) & (layer = C.Default) & (index = 0));
+  Overrides; AliasDistinctFileKeys; CallerStorage
+RETURN 0 END main;
+END Main.

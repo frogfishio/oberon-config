@@ -1,0 +1,18 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT Config, IO, Console := IO.Console, Text;
+PROCEDURE main(): INTEGER;
+VAR schema: Config.SchemaState; inputs: Config.InputState; settings: Config.ResultState;
+  declarations, values, result, scratch: ARRAY 1 OF Config.Entry; seen: ARRAY 1 OF SET;
+  issue: Config.Issue; port: INTEGER;
+BEGIN
+  ASSERT(Config.InitWith(schema, declarations)); ASSERT(Config.ClearWith(inputs, values));
+  ASSERT(Config.ClearResultWith(settings, result));
+  ASSERT(Config.IntegerWith(schema, declarations, "server.port", 8080, 1, 65535) = Config.Ok);
+  ASSERT(Config.PutWith(inputs, values, Config.Environment, "server.port", Config.Int, 9000, 0) = Config.Ok);
+  ASSERT(Config.ResolveWith(schema, declarations, inputs, values, settings, result, scratch, seen, issue) = Config.Ok);
+  ASSERT(Config.GetIntWith(settings, result, "server.port", port));
+  ASSERT(Console.PrintLine("port " + Text.FromInt(port)) = IO.Ok)
+RETURN 0 END main;
+END Main.

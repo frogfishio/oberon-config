@@ -1,0 +1,393 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Bounded typed configuration overlays. *)
+MODULE Config;
+CONST Ok* = 0; InvalidInput* = 1; Duplicate* = 2; Range* = 3; WrongType* = 4;
+  Default* = 0; File* = 1; Environment* = 2; Argument* = 3;
+  Int* = 1; Bool* = 2; Text* = 3;
+  SettingLimit = 64; InputLimit = 256; KeyLimit = 128; TextLimit = 256; (* LIMITS.md#legacy-capacities *)
+TYPE
+  (** Opaque storage for a schema, input, resolved value or scratch entry. *)
+  Entry* = RECORD key, text, alias, source: STRING; kind, number, low, high, layer, index: INTEGER END;
+  (** Caller-owned schema cursor. *)
+  SchemaState* = RECORD n, capacity: INTEGER; bound: BOOLEAN END;
+  (** Caller-owned input cursor. *)
+  InputState* = RECORD n, capacity: INTEGER; bound: BOOLEAN END;
+  (** Caller-owned result cursor. *)
+  ResultState* = RECORD n, capacity: INTEGER; bound: BOOLEAN END;
+  (** Schema of at most 64 named settings. *)
+  Schema* = RECORD n: INTEGER; entries: ARRAY SettingLimit OF Entry END;
+  (** Up to 256 typed overlay entries. *)
+  Inputs* = RECORD n: INTEGER; entries: ARRAY InputLimit OF Entry END;
+  (** Resolved values and origins. *)
+  Settings* = RECORD n: INTEGER; entries: ARRAY SettingLimit OF Entry END;
+  (** Location and reason for a resolution failure. *)
+  Issue* = RECORD code*, layer*, index*: INTEGER; key*: STRING END;
+
+(* Validate the ASCII dotted path and legacy length, when applicable. LIMITS.md#legacy-capacities *)
+PROCEDURE Valid(key: STRING; legacy: BOOLEAN): BOOLEAN;
+VAR j, c: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (LEN(key) > 0) & (~legacy OR (LEN(key) <= KeyLimit));
+  j := 0;
+  WHILE ok & (j < LEN(key)) DO
+    c := ORD(key[j]);
+    IF ~(((c >= 65) & (c <= 90)) OR ((c >= 97) & (c <= 122)) OR
+         ((c >= 48) & (c <= 57)) OR (c = 95) OR (c = 45) OR (c = 46)) THEN ok := FALSE END;
+    IF key[j] = "." THEN
+      IF (j = 0) OR (j = LEN(key) - 1) THEN ok := FALSE
+      ELSIF key[j - 1] = "." THEN ok := FALSE END
+    END;
+    INC(j)
+  END
+RETURN ok END Valid;
+
+(* Two paths conflict if one names an ancestor of the other. *)
+PROCEDURE Conflict(a, b: STRING): BOOLEAN;
+VAR j, n: INTEGER; same: BOOLEAN;
+BEGIN
+  n := LEN(a); IF LEN(b) < n THEN n := LEN(b) END;
+  same := TRUE; j := 0;
+  WHILE same & (j < n) DO same := a[j] = b[j]; INC(j) END;
+  IF same & (LEN(a) # LEN(b)) THEN
+    IF LEN(a) < LEN(b) THEN same := b[n] = "." ELSE same := a[n] = "." END
+  END
+RETURN same END Conflict;
+
+(** Reset a schema. *)
+PROCEDURE Init*(VAR s: Schema);
+VAR j: INTEGER;
+BEGIN FOR j := 0 TO s.n - 1 DO s.entries[j].key := ""; s.entries[j].text := ""; s.entries[j].alias := ""; s.entries[j].source := "" END; s.n := 0 END Init;
+(** Remove all overlay entries. *)
+PROCEDURE Clear*(VAR i: Inputs);
+VAR j: INTEGER;
+BEGIN FOR j := 0 TO i.n - 1 DO i.entries[j].key := ""; i.entries[j].text := ""; i.entries[j].source := "" END; i.n := 0 END Clear;
+
+(* Insert a validated schema declaration. LIMITS.md#legacy-capacities *)
+PROCEDURE Add(VAR n: INTEGER; VAR entries: ARRAY OF Entry; key: STRING; kind, value, low, high: INTEGER; text: STRING; legacy: BOOLEAN): INTEGER;
+VAR j, r: INTEGER;
+BEGIN
+  r := Ok;
+  IF ~Valid(key, legacy) OR (n = LEN(entries)) OR (low > high) OR (value < low) OR (value > high) OR (legacy & (LEN(text) > TextLimit)) THEN r := InvalidInput END;
+  IF r = Ok THEN
+    FOR j := 0 TO n - 1 DO IF Conflict(entries[j].key, key) THEN r := Duplicate END END
+  END;
+  IF r = Ok THEN
+    j := n; INC(n); entries[j].key := key; entries[j].kind := kind;
+    entries[j].number := value; entries[j].text := text; entries[j].low := low; entries[j].high := high;
+    entries[j].layer := Default; entries[j].index := 0; entries[j].alias := ""; entries[j].source := ""
+  END
+RETURN r END Add;
+(** Declare an integer with inclusive bounds and a default. *)
+PROCEDURE Integer*(VAR s: Schema; key: STRING; value, low, high: INTEGER): INTEGER;
+RETURN Add(s.n, s.entries, key, Int, value, low, high, "", TRUE) END Integer;
+(** Declare a Boolean and its default. *)
+PROCEDURE Boolean*(VAR s: Schema; key: STRING; value: BOOLEAN): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF value THEN n := 1 END
+RETURN Add(s.n, s.entries, key, Bool, n, 0, 1, "", TRUE) END Boolean;
+(** Declare text and its default. *)
+PROCEDURE String*(VAR s: Schema; key, value: STRING): INTEGER;
+RETURN Add(s.n, s.entries, key, Text, 0, 0, 0, value, TRUE) END String;
+
+(** Bind a schema key to one explicit environment variable name. *)
+PROCEDURE EnvironmentCore(n: INTEGER; VAR entries: ARRAY OF Entry; key, name: STRING; legacy: BOOLEAN): INTEGER;
+VAR j, found, rc: INTEGER;
+BEGIN
+  rc := Ok; found := -1;
+  IF ~Valid(name, legacy) OR (LEN(name) = 0) THEN rc := InvalidInput END;
+  FOR j := 0 TO n - 1 DO
+    IF entries[j].key = key THEN found := j END;
+    IF (entries[j].alias = name) & (name # "") THEN rc := Duplicate END
+  END;
+  IF found < 0 THEN rc := InvalidInput
+  ELSIF entries[found].alias # "" THEN rc := Duplicate
+  ELSIF rc = Ok THEN entries[found].alias := name END
+RETURN rc END EnvironmentCore;
+
+(** Bind a schema key to one explicit environment variable name. *)
+PROCEDURE EnvironmentKey*(VAR s: Schema; key, name: STRING): INTEGER;
+RETURN EnvironmentCore(s.n, s.entries, key, name, TRUE) END EnvironmentKey;
+
+(* Insert an input after validating its layer and key. LIMITS.md#legacy-capacities *)
+PROCEDURE AddInput(VAR n: INTEGER; VAR entries: ARRAY OF Entry; layer: INTEGER; key: STRING; kind, value, index: INTEGER; text: STRING; legacy: BOOLEAN): INTEGER;
+VAR j, r: INTEGER;
+BEGIN
+  r := Ok;
+  IF (layer < File) OR (layer > Argument) OR ~Valid(key, legacy) OR (n = LEN(entries)) OR (index < 0) OR (legacy & (LEN(text) > TextLimit)) THEN r := InvalidInput END;
+  IF r = Ok THEN
+    FOR j := 0 TO n - 1 DO
+      IF (entries[j].layer = layer) & Conflict(entries[j].key, key) THEN r := Duplicate END
+    END
+  END;
+  IF r = Ok THEN
+    j := n; INC(n); entries[j].layer := layer; entries[j].key := key;
+    entries[j].kind := kind; entries[j].number := value; entries[j].text := text; entries[j].index := index; entries[j].source := ""
+  END
+RETURN r END AddInput;
+(** Add a typed integer or Boolean input; Boolean values are 0 or 1. *)
+PROCEDURE Put*(VAR i: Inputs; layer: INTEGER; key: STRING; kind, value, index: INTEGER): INTEGER;
+VAR r: INTEGER;
+BEGIN
+  r := InvalidInput;
+  IF (kind = Int) OR (kind = Bool) THEN r := AddInput(i.n, i.entries, layer, key, kind, value, index, "", TRUE) END
+RETURN r END Put;
+(** Add a text input. *)
+PROCEDURE PutText*(VAR i: Inputs; layer: INTEGER; key, value: STRING; index: INTEGER): INTEGER;
+RETURN AddInput(i.n, i.entries, layer, key, Text, 0, index, value, TRUE) END PutText;
+(** Supply an environment variable name or argument key and its raw value. *)
+PROCEDURE Override*(VAR i: Inputs; layer: INTEGER; key, value: STRING; index: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  rc := InvalidInput;
+  IF (layer = Environment) OR (layer = Argument) THEN
+    rc := AddInput(i.n, i.entries, layer, key, 0, 0, index, value, TRUE);
+    IF (rc = Ok) & (layer = Environment) THEN i.entries[i.n - 1].source := key END
+  END
+RETURN rc END Override;
+
+(** Attach a file source name to an existing input at the given index. *)
+(* Attach a source to an existing file entry. LIMITS.md#legacy-capacities *)
+PROCEDURE FileSourceCore(n: INTEGER; VAR entries: ARRAY OF Entry; key, name: STRING; legacy: BOOLEAN): INTEGER;
+VAR j, found, rc: INTEGER;
+BEGIN
+  found := -1; rc := Ok;
+  FOR j := 0 TO n - 1 DO IF (entries[j].layer = File) & (entries[j].key = key) THEN found := j END END;
+  IF (found < 0) OR (LEN(name) = 0) OR (legacy & (LEN(name) > TextLimit)) THEN rc := InvalidInput
+  ELSE entries[found].source := name END
+RETURN rc END FileSourceCore;
+
+(** Attach a file source name to an existing input. *)
+PROCEDURE FileSource*(VAR i: Inputs; key, name: STRING): INTEGER;
+RETURN FileSourceCore(i.n, i.entries, key, name, TRUE) END FileSource;
+
+(* Accumulate negatively so the minimum signed integer remains representable. LIMITS.md#integer-representation *)
+PROCEDURE ParseInteger(text: STRING; VAR value: INTEGER): INTEGER;
+VAR i, digit, n, last, rc: INTEGER; negative: BOOLEAN;
+BEGIN
+  i := 0; n := 0; rc := Ok; negative := FALSE;
+  IF LEN(text) = 0 THEN rc := InvalidInput
+  ELSE
+    IF text[0] = "-" THEN negative := TRUE; INC(i)
+    ELSIF text[0] = "+" THEN INC(i) END;
+    IF i = LEN(text) THEN rc := InvalidInput END;
+    last := 7; IF negative THEN last := 8 END;
+    WHILE (i < LEN(text)) & (rc = Ok) DO
+      digit := ORD(text[i]) - 48;
+      IF (digit < 0) OR (digit > 9) THEN rc := InvalidInput
+      ELSIF (n < -922337203685477580) OR ((n = -922337203685477580) & (digit > last)) THEN rc := Range
+      ELSE n := n * 10 - digit END;
+      INC(i)
+    END;
+    IF rc = Ok THEN IF negative THEN value := n ELSE value := -n END END
+  END
+RETURN rc END ParseInteger;
+
+(** Validate all inputs and atomically replace result on success. *)
+PROCEDURE ResolveCore(sn: INTEGER; schema: ARRAY OF Entry; inputCount: INTEGER; inputs: ARRAY OF Entry; VAR resultCount: INTEGER; VAR result: ARRAY OF Entry; VAR next: ARRAY OF Entry; VAR seen: ARRAY OF SET; VAR issue: Issue): INTEGER;
+VAR a, b, found, code, number, oldCount: INTEGER; raw: BOOLEAN;
+BEGIN
+  code := Ok;
+  FOR a := 0 TO sn - 1 DO next[a] := schema[a]; seen[a] := {} END;
+  a := 0;
+  WHILE (a < inputCount) & (code = Ok) DO
+    found := -1; raw := inputs[a].kind = 0;
+    FOR b := 0 TO sn - 1 DO
+      IF (inputs[a].layer = Environment) & raw THEN
+        IF (schema[b].alias # "") & (schema[b].alias = inputs[a].key) THEN found := b END
+      ELSIF schema[b].key = inputs[a].key THEN found := b END
+    END;
+    number := inputs[a].number;
+    IF found < 0 THEN code := InvalidInput
+    ELSIF raw THEN
+      IF schema[found].kind = Int THEN code := ParseInteger(inputs[a].text, number)
+      ELSIF schema[found].kind = Bool THEN
+        IF inputs[a].text = "true" THEN number := 1
+        ELSIF inputs[a].text = "false" THEN number := 0 ELSE code := InvalidInput END
+      END
+    ELSIF schema[found].kind # inputs[a].kind THEN code := WrongType END;
+    IF (code = Ok) & ((number < schema[found].low) OR (number > schema[found].high)) THEN code := Range END;
+    IF code = Ok THEN
+      IF inputs[a].layer IN seen[found] THEN code := Duplicate
+      ELSE INCL(seen[found], inputs[a].layer) END
+    END;
+    IF code # Ok THEN
+      issue.code := code; issue.key := inputs[a].key; issue.layer := inputs[a].layer; issue.index := inputs[a].index
+    ELSIF inputs[a].layer > next[found].layer THEN
+      next[found].number := number; next[found].text := inputs[a].text;
+      next[found].layer := inputs[a].layer; next[found].index := inputs[a].index;
+      next[found].source := inputs[a].source
+    END;
+    INC(a)
+  END;
+  IF code = Ok THEN
+    oldCount := resultCount; FOR a := 0 TO sn - 1 DO result[a] := next[a] END;
+    FOR a := sn TO oldCount - 1 DO result[a].key := ""; result[a].text := ""; result[a].alias := ""; result[a].source := "" END;
+    resultCount := sn; issue.code := Ok; issue.key := ""; issue.layer := Default; issue.index := 0 END;
+  FOR a := 0 TO sn - 1 DO next[a].key := ""; next[a].text := ""; next[a].alias := ""; next[a].source := "" END
+RETURN code END ResolveCore;
+(** Validate all inputs and atomically replace result on success. *)
+PROCEDURE Resolve*(s: Schema; i: Inputs; VAR result: Settings; VAR issue: Issue): INTEGER;
+VAR next: ARRAY SettingLimit OF Entry; seen: ARRAY SettingLimit OF SET;
+BEGIN
+RETURN ResolveCore(s.n, s.entries, i.n, i.entries, result.n, result.entries, next, seen, issue) END Resolve;
+(** Read an integer; FALSE leaves value unchanged. *)
+PROCEDURE GetIntCore(n: INTEGER; entries: ARRAY OF Entry; key: STRING; VAR value: INTEGER): BOOLEAN;
+VAR j: INTEGER; ok: BOOLEAN;
+BEGIN ok := FALSE; FOR j := 0 TO n - 1 DO
+  IF (entries[j].key = key) & (entries[j].kind = Int) THEN value := entries[j].number; ok := TRUE END
+END
+RETURN ok END GetIntCore;
+(** Read the requested resolved value or origin. *)
+PROCEDURE GetInt*(s: Settings; key: STRING; VAR value: INTEGER): BOOLEAN;
+RETURN GetIntCore(s.n, s.entries, key, value) END GetInt;
+(** Read a Boolean; FALSE leaves value unchanged. *)
+PROCEDURE GetBoolCore(n: INTEGER; entries: ARRAY OF Entry; key: STRING; VAR value: BOOLEAN): BOOLEAN;
+VAR j: INTEGER; ok: BOOLEAN;
+BEGIN ok := FALSE; FOR j := 0 TO n - 1 DO
+  IF (entries[j].key = key) & (entries[j].kind = Bool) THEN value := entries[j].number = 1; ok := TRUE END
+END
+RETURN ok END GetBoolCore;
+(** Read the requested resolved value or origin. *)
+PROCEDURE GetBool*(s: Settings; key: STRING; VAR value: BOOLEAN): BOOLEAN;
+RETURN GetBoolCore(s.n, s.entries, key, value) END GetBool;
+(** Read text; FALSE leaves value unchanged. *)
+PROCEDURE GetTextCore(n: INTEGER; entries: ARRAY OF Entry; key: STRING; VAR value: STRING): BOOLEAN;
+VAR j: INTEGER; ok: BOOLEAN;
+BEGIN ok := FALSE; FOR j := 0 TO n - 1 DO
+  IF (entries[j].key = key) & (entries[j].kind = Text) THEN value := entries[j].text; ok := TRUE END
+END
+RETURN ok END GetTextCore;
+(** Read the requested resolved value or origin. *)
+PROCEDURE GetText*(s: Settings; key: STRING; VAR value: STRING): BOOLEAN;
+RETURN GetTextCore(s.n, s.entries, key, value) END GetText;
+(** Read the winning input's layer and caller-supplied index. *)
+PROCEDURE OriginCore(n: INTEGER; entries: ARRAY OF Entry; key: STRING; VAR layer, index: INTEGER): BOOLEAN;
+VAR j: INTEGER; ok: BOOLEAN;
+BEGIN ok := FALSE; FOR j := 0 TO n - 1 DO
+  IF entries[j].key = key THEN layer := entries[j].layer; index := entries[j].index; ok := TRUE END
+END
+RETURN ok END OriginCore;
+(** Read the requested resolved value or origin. *)
+PROCEDURE Origin*(s: Settings; key: STRING; VAR layer, index: INTEGER): BOOLEAN;
+RETURN OriginCore(s.n, s.entries, key, layer, index) END Origin;
+(** Read a nonempty winning environment or file source name. *)
+PROCEDURE OriginNameCore(n: INTEGER; entries: ARRAY OF Entry; key: STRING; VAR name: STRING): BOOLEAN;
+VAR j: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := FALSE;
+  FOR j := 0 TO n - 1 DO
+    IF (entries[j].key = key) & (entries[j].source # "") THEN name := entries[j].source; ok := TRUE END
+  END
+RETURN ok END OriginNameCore;
+(** Read the requested resolved value or origin. *)
+PROCEDURE OriginName*(s: Settings; key: STRING; VAR name: STRING): BOOLEAN;
+RETURN OriginNameCore(s.n, s.entries, key, name) END OriginName;
+
+(* Release managed string references held by occupied entries. *)
+PROCEDURE Release(VAR entries: ARRAY OF Entry; n: INTEGER);
+VAR j: INTEGER;
+BEGIN FOR j := 0 TO n - 1 DO entries[j].key := ""; entries[j].text := ""; entries[j].alias := ""; entries[j].source := "" END END Release;
+
+(** Bind or reset a schema, releasing its previously occupied entries. *)
+PROCEDURE InitWith*(VAR s: SchemaState; VAR entries: ARRAY OF Entry): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := ~s.bound OR (s.capacity = LEN(entries));
+  IF ok THEN IF s.bound THEN Release(entries, s.n) END; s.n := 0; s.capacity := LEN(entries); s.bound := TRUE END
+RETURN ok END InitWith;
+(** Bind or clear the input collection. *)
+PROCEDURE ClearWith*(VAR i: InputState; VAR entries: ARRAY OF Entry): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := ~i.bound OR (i.capacity = LEN(entries));
+  IF ok THEN IF i.bound THEN Release(entries, i.n) END; i.n := 0; i.capacity := LEN(entries); i.bound := TRUE END
+RETURN ok END ClearWith;
+(** Bind or clear a result collection. *)
+PROCEDURE ClearResultWith*(VAR r: ResultState; VAR entries: ARRAY OF Entry): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := ~r.bound OR (r.capacity = LEN(entries));
+  IF ok THEN IF r.bound THEN Release(entries, r.n) END; r.n := 0; r.capacity := LEN(entries); r.bound := TRUE END
+RETURN ok END ClearResultWith;
+(** Declare an integer in caller storage. *)
+PROCEDURE IntegerWith*(VAR s: SchemaState; VAR entries: ARRAY OF Entry; key: STRING; value, low, high: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN rc := InvalidInput; IF s.bound & (s.capacity = LEN(entries)) THEN rc := Add(s.n, entries, key, Int, value, low, high, "", FALSE) END
+RETURN rc END IntegerWith;
+(** Declare a Boolean in caller storage. *)
+PROCEDURE BooleanWith*(VAR s: SchemaState; VAR entries: ARRAY OF Entry; key: STRING; value: BOOLEAN): INTEGER;
+VAR rc, n: INTEGER;
+BEGIN rc := InvalidInput; n := 0; IF value THEN n := 1 END;
+  IF s.bound & (s.capacity = LEN(entries)) THEN rc := Add(s.n, entries, key, Bool, n, 0, 1, "", FALSE) END
+RETURN rc END BooleanWith;
+(** Declare text in caller storage. *)
+PROCEDURE StringWith*(VAR s: SchemaState; VAR entries: ARRAY OF Entry; key, value: STRING): INTEGER;
+VAR rc: INTEGER;
+BEGIN rc := InvalidInput; IF s.bound & (s.capacity = LEN(entries)) THEN rc := Add(s.n, entries, key, Text, 0, 0, 0, value, FALSE) END
+RETURN rc END StringWith;
+(** Bind an environment name in caller storage. *)
+PROCEDURE EnvironmentKeyWith*(VAR s: SchemaState; VAR entries: ARRAY OF Entry; key, name: STRING): INTEGER;
+VAR rc: INTEGER;
+BEGIN rc := InvalidInput; IF s.bound & (s.capacity = LEN(entries)) THEN rc := EnvironmentCore(s.n, entries, key, name, FALSE) END
+RETURN rc END EnvironmentKeyWith;
+(** Add a typed integer or Boolean input in caller storage. *)
+PROCEDURE PutWith*(VAR i: InputState; VAR entries: ARRAY OF Entry; layer: INTEGER; key: STRING; kind, value, index: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN rc := InvalidInput; IF i.bound & (i.capacity = LEN(entries)) & ((kind = Int) OR (kind = Bool)) THEN rc := AddInput(i.n, entries, layer, key, kind, value, index, "", FALSE) END
+RETURN rc END PutWith;
+(** Add a text input in caller storage. *)
+PROCEDURE PutTextWith*(VAR i: InputState; VAR entries: ARRAY OF Entry; layer: INTEGER; key, value: STRING; index: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN rc := InvalidInput; IF i.bound & (i.capacity = LEN(entries)) THEN rc := AddInput(i.n, entries, layer, key, Text, 0, index, value, FALSE) END
+RETURN rc END PutTextWith;
+(** Add a raw environment or argument override in caller storage. *)
+PROCEDURE OverrideWith*(VAR i: InputState; VAR entries: ARRAY OF Entry; layer: INTEGER; key, value: STRING; index: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN rc := InvalidInput;
+  IF i.bound & (i.capacity = LEN(entries)) & ((layer = Environment) OR (layer = Argument)) THEN
+    rc := AddInput(i.n, entries, layer, key, 0, 0, index, value, FALSE);
+    IF (rc = Ok) & (layer = Environment) THEN entries[i.n - 1].source := key END
+  END
+RETURN rc END OverrideWith;
+(** Attach a file source to a caller-owned input. *)
+PROCEDURE FileSourceWith*(VAR i: InputState; VAR entries: ARRAY OF Entry; key, name: STRING): INTEGER;
+VAR rc: INTEGER;
+BEGIN rc := InvalidInput; IF i.bound & (i.capacity = LEN(entries)) THEN rc := FileSourceCore(i.n, entries, key, name, FALSE) END
+RETURN rc END FileSourceWith;
+(** Resolve into caller storage atomically; scratch arrays must fit the schema. *)
+PROCEDURE ResolveWith*(s: SchemaState; schema: ARRAY OF Entry; i: InputState; inputs: ARRAY OF Entry; VAR r: ResultState; VAR result, scratch: ARRAY OF Entry; VAR seen: ARRAY OF SET; VAR issue: Issue): INTEGER;
+VAR rc: INTEGER;
+BEGIN rc := InvalidInput;
+  IF s.bound & i.bound & r.bound & (s.capacity = LEN(schema)) & (i.capacity = LEN(inputs)) & (r.capacity = LEN(result)) & (s.n <= LEN(result)) & (s.n <= LEN(scratch)) & (s.n <= LEN(seen)) THEN
+    rc := ResolveCore(s.n, schema, i.n, inputs, r.n, result, scratch, seen, issue)
+  END
+RETURN rc END ResolveWith;
+
+(** Read a resolved value or origin from caller storage. *)
+PROCEDURE GetIntWith*(r: ResultState; entries: ARRAY OF Entry; key: STRING; VAR value: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := FALSE; IF r.bound & (r.capacity = LEN(entries)) THEN ok := GetIntCore(r.n, entries, key, value) END
+RETURN ok END GetIntWith;
+
+(** Read a resolved value or origin from caller storage. *)
+PROCEDURE GetBoolWith*(r: ResultState; entries: ARRAY OF Entry; key: STRING; VAR value: BOOLEAN): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := FALSE; IF r.bound & (r.capacity = LEN(entries)) THEN ok := GetBoolCore(r.n, entries, key, value) END
+RETURN ok END GetBoolWith;
+
+(** Read a resolved value or origin from caller storage. *)
+PROCEDURE GetTextWith*(r: ResultState; entries: ARRAY OF Entry; key: STRING; VAR value: STRING): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := FALSE; IF r.bound & (r.capacity = LEN(entries)) THEN ok := GetTextCore(r.n, entries, key, value) END
+RETURN ok END GetTextWith;
+
+(** Read a resolved value or origin from caller storage. *)
+PROCEDURE OriginWith*(r: ResultState; entries: ARRAY OF Entry; key: STRING; VAR layer, index: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := FALSE; IF r.bound & (r.capacity = LEN(entries)) THEN ok := OriginCore(r.n, entries, key, layer, index) END
+RETURN ok END OriginWith;
+
+(** Read a resolved value or origin from caller storage. *)
+PROCEDURE OriginNameWith*(r: ResultState; entries: ARRAY OF Entry; key: STRING; VAR name: STRING): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := FALSE; IF r.bound & (r.capacity = LEN(entries)) THEN ok := OriginNameCore(r.n, entries, key, name) END
+RETURN ok END OriginNameWith;
+END Config.

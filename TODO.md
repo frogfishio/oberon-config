@@ -60,3 +60,7 @@ PROCEDURE GetText*(settings: Settings; key: STRING; VAR value: STRING): BOOLEAN;
   a read failure and cleanup failure while retaining the primary diagnostic.
 - [ ] Reload after reusing scratch, then confirm old and new managed strings
   remain independent. Redact a secret in every error and origin display.
+
+## Oberon Patterns review
+
+The bounded snapshot and explicit source inputs follow the ecosystem handbook: retain values independently of caller scratch, report failure without replacing committed output, and keep OS access at the boundary. Revisit when adding providers or borrowed storage.

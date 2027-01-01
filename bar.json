@@ -1,0 +1,160 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    {
+      "id": "OVERLAY",
+      "statement": "Typed inputs override defaults in file, environment, argument order regardless of insertion order, and retain their origin.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "precedence",
+        "text"
+      ]
+    },
+    {
+      "id": "REFUSAL",
+      "statement": "Invalid input leaves the previous resolved settings intact and reports its source; ambiguous paths are refused.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "range",
+        "paths",
+        "min-integer"
+      ]
+    },
+    {
+      "id": "STORAGE",
+      "statement": "Caller-owned schema, input, result and scratch arrays support larger configurations and preserve the committed result when capacity or validation fails.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "scratch-fit",
+        "caller-text"
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "id": "self",
+      "package": "tests",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "id": "precedence",
+      "file": "src/Config.ob",
+      "client": "self",
+      "old": "inputs[a].layer > next[found].layer",
+      "new": "inputs[a].layer < next[found].layer",
+      "caught": {
+        "at": "ASSERT(C.GetInt(settings, \"port\", value) & (value = 9002));"
+      }
+    },
+    {
+      "id": "text",
+      "file": "src/Config.ob",
+      "client": "self",
+      "old": "next[found].text := inputs[a].text",
+      "new": "next[found].text := \"\"",
+      "caught": {
+        "at": "ASSERT(C.GetText(settings, \"server.name\", text) & (text = \"env\"));"
+      }
+    },
+    {
+      "id": "range",
+      "file": "src/Config.ob",
+      "client": "self",
+      "old": "THEN code := Range END",
+      "new": "THEN code := Ok END",
+      "caught": {
+        "at": "ASSERT((C.Resolve(schema, inputs, settings, issue) = C.Range) & (issue.layer = C.File));"
+      }
+    },
+    {
+      "id": "paths",
+      "file": "src/Config.ob",
+      "client": "self",
+      "old": "ELSIF key[j - 1] = \".\" THEN ok := FALSE END",
+      "new": "ELSIF key[j - 1] = \".\" THEN ok := TRUE END",
+      "caught": {
+        "at": "C.String(schema, \"a..b\", \"bad\") = C.InvalidInput"
+      }
+    },
+    {
+      "id": "min-integer",
+      "file": "src/Config.ob",
+      "client": "self",
+      "old": "last := 7; IF negative THEN last := 8 END;",
+      "new": "last := 7; IF negative THEN last := 7 END;",
+      "caught": {
+        "at": "ASSERT((C.Resolve(schema, inputs, settings, issue) = C.Ok) & (issue.code = C.Ok));"
+      }
+    },
+    {
+      "id": "scratch-fit",
+      "file": "src/Config.ob",
+      "client": "self",
+      "old": "(s.n <= LEN(scratch))",
+      "new": "(s.n < LEN(scratch))",
+      "caught": {
+        "at": "ASSERT((C.ResolveWith(s, schema, i, inputs, r, result, scratch, seen, issue) = C.Ok) & (issue.code = C.Ok));"
+      }
+    },
+    {
+      "id": "caller-text",
+      "file": "src/Config.ob",
+      "client": "self",
+      "old": "Add(s.n, entries, key, Text, 0, 0, 0, value, FALSE)",
+      "new": "Add(s.n, entries, key, Text, 0, 0, 0, value, TRUE)",
+      "caught": {
+        "at": "ASSERT(rc = C.Ok);"
+      }
+    }
+  ],
+  "example": {
+    "package": "examples",
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
+  },
+  "borrowed": [],
+  "unnoticed": [],
+  "performance": [
+    {
+      "id": "resolve",
+      "statement": "Resolve a one-key overlay with bounded memory.",
+      "package": "benchmarks",
+      "unit": "thousand resolutions",
+      "small": 100,
+      "large": 400,
+      "at_least": 100,
+      "memory_kb": 4000
+    }
+  ],
+  "jobs": [
+    {
+      "id": "default",
+      "ask": "Declare an integer port with default 8080, resolve without inputs and print it.",
+      "input": "",
+      "expect": "8080"
+    },
+    {
+      "id": "text",
+      "ask": "Declare text name with default local, overlay environment value remote, and print the resolved name.",
+      "input": "",
+      "expect": "remote"
+    },
+    {
+      "id": "refuse",
+      "ask": "Declare port with range 1 through 9, try a file value 10, and print range when resolution refuses it.",
+      "input": "",
+      "expect": "range"
+    }
+  ]
+}

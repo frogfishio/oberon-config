@@ -1,0 +1,18 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT Config, Process, Text;
+PROCEDURE main(): INTEGER;
+VAR schema: Config.Schema; inputs: Config.Inputs; settings: Config.Settings;
+  issue: Config.Issue; arg: STRING; n, at, i, value: INTEGER;
+BEGIN
+  ASSERT(Process.Argument(0, arg) = Process.Ok); ASSERT(Text.ParseInt(arg, n, at) = 0);
+  Config.Init(schema); Config.Clear(inputs);
+  ASSERT(Config.Integer(schema, "port", 8080, 1, 65535) = Config.Ok);
+  ASSERT(Config.Put(inputs, Config.Environment, "port", Config.Int, 9000, 0) = Config.Ok);
+  FOR i := 1 TO n * 1000 DO
+    ASSERT(Config.Resolve(schema, inputs, settings, issue) = Config.Ok);
+    ASSERT(Config.GetInt(settings, "port", value)); ASSERT(value = 9000)
+  END
+RETURN 0 END main;
+END Main.
